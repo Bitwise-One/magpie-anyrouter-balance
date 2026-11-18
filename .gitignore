@@ -1,0 +1,11 @@
+node_modules/
+*.tgz
+*.zip
+.env
+.env.*
+!.env.example
+plugin-auth.json
+.idea/
+.vscode/
+coverage/
+*.log
