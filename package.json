@@ -1,7 +1,7 @@
 {
   "name": "opencode-anyrouter-balance",
-  "version": "0.3.1",
-  "description": "AnyRouter balances, Beijing-day consumption statistics and optional daily check-in for magpie, with persisted account and WAF cookies.",
+  "version": "0.4.0",
+  "description": "AnyRouter balances, Beijing-day consumption statistics and optional daily check-in for magpie, with New API personal access tokens.",
   "type": "module",
   "main": "./index.mjs",
   "files": ["index.mjs", "session.mjs", "README.md"],
@@ -11,6 +11,6 @@
   "dependencies": { "tough-cookie": "^6.0.0" },
   "magpie": {
     "name": "AnyRouter 余额与签到",
-    "summary": { "zh": "一次导入 Cookie，显示余额与北京时间今日消耗，并支持用户开启每日签到。", "en": "Persisted balances, Beijing-day spend and optional daily check-in for AnyRouter." }
+    "summary": { "zh": "一次导入安全访问令牌，显示余额与北京时间今日消耗，并支持用户开启每日签到。", "en": "Balances, Beijing-day spend and optional daily check-in for AnyRouter using secure access tokens." }
   }
 }

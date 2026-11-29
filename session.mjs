@@ -1,4 +1,4 @@
-import { Cookie, CookieJar } from "tough-cookie"
+import { CookieJar } from "tough-cookie"
 
 export const DEFAULT_BASE_URL = "https://anyrouter.top"
 export const DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
@@ -8,9 +8,8 @@ const UNSBOX = [15, 35, 29, 24, 33, 16, 1, 38, 10, 9, 19, 31, 40, 27, 22, 23,
   25, 13, 6, 11, 39, 18, 20, 8, 14, 21, 32, 26, 2, 30, 7, 4,
   17, 5, 3, 28, 34, 37, 12, 36]
 const ARG1 = /\b(?:var|let|const)\s+arg1\s*=\s*(['"])([0-9a-fA-F]{40})\1/
-const CHECKIN_CAPTCHA = /验证码|人机验证|captcha/i
+const CHECKIN_CAPTCHA = /验证码|人机验证|captcha|turnstile/i
 const CHECKIN_ALREADY = /已(?:经)?签到|(?:今日|今天).*签过|already.*(?:signed|checked)/i
-const CHECKIN_REWARD = /(?:获得|奖励|领取|received|awarded|earned)\s*[$＄]\s*(\d+(?:\.\d+)?)/i
 
 export class AnyRouterError extends Error {
   constructor(kind, message, credential) {
@@ -32,36 +31,17 @@ export function normalizeBaseURL(value = DEFAULT_BASE_URL) {
   return url.href.replace(/\/+$/, "")
 }
 
-// Drop last-access timestamps: reading an unchanged cookie must not rewrite credentials.
-function serializeJar(jar) {
-  const state = jar.serializeSync()
-  for (const cookie of state.cookies) delete cookie.lastAccessed
-  return JSON.stringify(state)
+function serializeCredential(accessToken, jar) {
+  const wafCookies = jar.serializeSync()
+  for (const cookie of wafCookies.cookies) delete cookie.lastAccessed
+  return JSON.stringify({ version: 2, accessToken, wafCookies })
 }
 
-export function importCookie(raw, baseURL = DEFAULT_BASE_URL) {
-  const base = normalizeBaseURL(baseURL)
-  if (typeof raw !== "string" || !raw.trim() || /[\r\n]/.test(raw)) {
-    throw new AnyRouterError("config", "请粘贴单个账号的完整 Cookie 字符串")
+export function importAccessToken(raw) {
+  if (typeof raw !== "string" || !/^nap_[A-Za-z0-9]{43}$/.test(raw.trim())) {
+    throw new AnyRouterError("config", "请输入完整的 New API 安全访问令牌（nap_ 开头）")
   }
-  const jar = new CookieJar()
-  const url = `${base}/api/user/self`
-  const secure = new URL(url).protocol === "https:"
-  for (const part of raw.trim().replace(/^Cookie:\s*/i, "").split(";")) {
-    if (!part.trim()) continue
-    const cookie = Cookie.parse(part.trim())
-    if (!cookie || !cookie.key || !part.includes("=")) {
-      throw new AnyRouterError("config", "Cookie 格式无效，请使用 name=value; name=value")
-    }
-    cookie.path = "/"
-    cookie.secure = secure
-    try { jar.setCookieSync(cookie, url) }
-    catch { throw new AnyRouterError("config", "Cookie 格式或作用域无效") }
-  }
-  if (!jar.getCookiesSync(url).some(cookie => cookie.key === "session" && cookie.value)) {
-    throw new AnyRouterError("config", "完整 Cookie 必须包含有效的 session 登录凭据")
-  }
-  return serializeJar(jar)
+  return serializeCredential(raw.trim(), new CookieJar())
 }
 
 function challengeCookie(arg) {
@@ -79,8 +59,8 @@ function userData(data, userId) {
       || !Number.isSafeInteger(user.id) || user.id < 1) {
     throw new AnyRouterError("upstream", "余额响应缺少有效的用户 ID")
   }
-  if (String(user.id) !== userId) {
-    throw new AnyRouterError("config", "Cookie 与 New-Api-User 不属于同一个账号，请重新核对用户 ID")
+  if (userId !== undefined && String(user.id) !== userId) {
+    throw new AnyRouterError("config", "安全访问令牌与保存的用户 ID 不匹配，请重新导入令牌")
   }
   if (!Number.isSafeInteger(user.quota) || !Number.isSafeInteger(user.used_quota)) {
     throw new AnyRouterError("upstream", "余额响应缺少有效的 quota/used_quota，不能显示估算值")
@@ -91,12 +71,19 @@ function userData(data, userId) {
 async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_URL,
   userAgent = DEFAULT_USER_AGENT, signal, fetcher = globalThis.fetch }, operation) {
   const base = normalizeBaseURL(baseURL)
-  if (typeof userId !== "string" || !/^[1-9]\d*$/.test(userId)) {
-    throw new AnyRouterError("config", "请输入浏览器 New-Api-User 请求头中的正整数用户 ID")
+  let saved
+  try { saved = JSON.parse(credential) }
+  catch { throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入安全访问令牌") }
+  if (!saved || saved.version !== 2 || typeof saved.accessToken !== "string"
+      || !/^nap_[A-Za-z0-9]{43}$/.test(saved.accessToken) || !saved.wafCookies) {
+    throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入安全访问令牌")
+  }
+  if (userId !== undefined && (typeof userId !== "string" || !/^[1-9]\d*$/.test(userId))) {
+    throw new AnyRouterError("config", "保存的 Any Router 用户 ID 无效，请重新导入令牌")
   }
   let jar
-  try { jar = CookieJar.deserializeSync(JSON.parse(credential)) }
-  catch { throw new AnyRouterError("config", "保存的 Cookie 状态损坏，请重新登录") }
+  try { jar = CookieJar.deserializeSync(saved.wafCookies) }
+  catch { throw new AnyRouterError("config", "保存的风控 Cookie 状态损坏，请重新导入安全访问令牌") }
   const abort = signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000)
 
   async function request(method, path) {
@@ -104,15 +91,14 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
     const attempts = method === "GET" ? 3 : 1
     for (let attempt = 0; attempt < attempts; attempt++) {
       const headers = new Headers({ Accept: "application/json, text/plain, */*",
-        "User-Agent": userAgent, Referer: `${base}/`, "New-Api-User": userId,
+        "User-Agent": userAgent, Referer: `${base}/`, Authorization: `Bearer ${saved.accessToken}`,
         Cookie: jar.getCookieStringSync(url) })
       let response
       try {
-        // magpie supplies the current account's proxy to this fetch.
         response = await fetcher(url, { method, headers, redirect: "manual", signal: abort })
       } catch {
         throw new AnyRouterError(abort.aborted ? "cancelled" : "network",
-          abort.aborted ? "请求已取消或超时" : "无法连接 AnyRouter，请检查该账号的代理与网络")
+          abort.aborted ? "请求已取消或超时" : "无法连接 Any Router，请检查该账号的代理与网络")
       }
       for (const value of response.headers.getSetCookie()) {
         jar.setCookieSync(value, url, { ignoreError: true })
@@ -121,10 +107,9 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
       const challenge = ARG1.exec(body)
       const denied = /denied/i.test(response.headers.get("X-Tengine-Error") ?? "")
       if (challenge || denied) {
-        // A POST may already have been applied. Never solve-and-replay it.
         if (method !== "GET" || !challenge || attempt === attempts - 1) {
           throw new AnyRouterError("waf", method === "GET"
-            ? "风控验证未通过：请在相同代理出口的浏览器完成验证，再更新 Cookie；交互验证码及未知挑战不能自动处理"
+            ? "风控验证未通过：请在相同代理出口的浏览器完成验证；交互验证码及未知挑战不能自动处理"
             : "签到 POST 被风控拦截：请求可能已被服务端执行，绝不自动重试；请在原站核对签到状态")
         }
         jar.setCookieSync(`${WAF_COOKIE}=${challengeCookie(challenge[2])}; Path=/${new URL(url).protocol === "https:" ? "; Secure" : ""}`, url)
@@ -132,25 +117,28 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
       }
       let data
       try { data = JSON.parse(body) }
-      catch { throw new AnyRouterError("waf", "接口返回非 JSON 页面，请检查浏览器验证状态；登录状态未被判定过期") }
+      catch { throw new AnyRouterError("waf", "接口返回非 JSON 页面，请检查浏览器验证状态；认证状态未被判定过期") }
       if (response.status === 401) {
-        throw new AnyRouterError("expired", "登录已失效，请重新导入 Cookie")
+        throw new AnyRouterError("expired", "安全访问令牌已失效或被撤销，请重新创建并导入令牌")
+      }
+      if (response.status === 403 && data.code === "ACCESS_TOKEN_SCOPE_DENIED") {
+        throw new AnyRouterError("scope", "安全访问令牌缺少此接口所需的权限，请重新签发包含对应权限的令牌")
       }
       if (response.status !== 200) {
-        throw new AnyRouterError("upstream", `接口返回 HTTP ${response.status}，登录状态保持不变`)
+        throw new AnyRouterError("upstream", `接口返回 HTTP ${response.status}，认证状态保持不变`)
       }
       return data
     }
   }
 
   try {
-    return { ...await operation(request), credential: serializeJar(jar) }
+    return { ...await operation(request), credential: serializeCredential(saved.accessToken, jar) }
   } catch (error) {
     if (error instanceof AnyRouterError) {
-      error.credential = serializeJar(jar)
+      error.credential = serializeCredential(saved.accessToken, jar)
       throw error
     }
-    throw new AnyRouterError("upstream", "读取接口响应失败，登录状态保持不变", serializeJar(jar))
+    throw new AnyRouterError("upstream", "读取接口响应失败，认证状态保持不变", serializeCredential(saved.accessToken, jar))
   }
 }
 
@@ -241,7 +229,7 @@ export async function queryUsage(options, clock = Date.now) {
       return { user, today: { ...range, quota: dailyQuota(stats) } }
     } catch (error) {
       if (!(error instanceof AnyRouterError)) throw error
-      if (error.kind === "cancelled" || error.kind === "expired") {
+      if (error.kind === "cancelled" || error.kind === "expired" || error.kind === "scope") {
         return { user, today: { ...range, error: error.message, kind: error.kind } }
       }
       // /api/log/self/stat can be blocked by a path-specific WAF rule while the
@@ -260,34 +248,53 @@ export async function queryUsage(options, clock = Date.now) {
   })
 }
 
+function apiMessage(data) {
+  return typeof data?.message_key === "string" ? data.message_key
+    : typeof data?.message === "string" ? data.message : ""
+}
+
 function checkinResult(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)
       || typeof data.success !== "boolean") {
     throw new AnyRouterError("upstream", "签到接口没有返回有效的成功状态")
   }
-  const message = typeof data.message === "string" ? data.message.trim() : ""
+  const message = apiMessage(data)
   if (CHECKIN_CAPTCHA.test(message)) return { outcome: "captcha", message }
-  if (CHECKIN_ALREADY.test(message)) {
-    return { outcome: "done", message }
+  if (CHECKIN_ALREADY.test(message)) return { outcome: "done", message }
+  if (!data.success) return { outcome: "failed", message: data.message || message || "签到失败" }
+  const quota = data.data?.quota_awarded
+  if (!Number.isSafeInteger(quota) || quota < 0) {
+    throw new AnyRouterError("upstream", "签到成功响应缺少有效的 quota_awarded；请在官网确认签到状态")
   }
-  if (!data.success) return { outcome: "failed", message: message || "签到失败" }
-  // AnyRouter's empty success message means there was nothing left to claim today.
-  if (!message) return { outcome: "done", message: "今日已签到" }
-  const reward = CHECKIN_REWARD.exec(message)
-  const credit = reward ? Number(reward[1]) : NaN
-  return { outcome: "claimed", message,
-    ...(Number.isFinite(credit) && credit > 0 ? { credit } : {}) }
+  return { outcome: "claimed", message: data.message || "签到成功",
+    ...(quota > 0 ? { credit: quota / 500000 } : {}) }
 }
 
 export async function checkIn(options) {
   return withAccountSession(options, async request => {
-    // Read-only warmup verifies account identity and acquires WAF cookies before mutation.
-    const warmup = await request("GET", "/api/user/self")
-    if (typeof warmup?.message === "string" && CHECKIN_CAPTCHA.test(warmup.message)) {
-      throw new AnyRouterError("waf", "签到前需要浏览器验证码，请在原站完成验证")
+    const status = await request("GET", "/api/user/checkin")
+    const checkin = status?.data
+    if (status?.success !== true || !checkin || typeof checkin !== "object" || Array.isArray(checkin)) {
+      const message = apiMessage(status)
+      if (/not enabled|未启用/i.test(message)) {
+        return { result: { outcome: "failed", message: "Any Router 当前未启用签到" } }
+      }
+      if (CHECKIN_CAPTCHA.test(message)) {
+        return { result: { outcome: "captcha", message: message || "请在原站完成 Turnstile 验证" } }
+      }
+      throw new AnyRouterError("upstream", "无法确认 Any Router 签到状态；未发送签到请求")
     }
-    userData(warmup, options.userId)
-    return { result: checkinResult(await request("POST", "/api/user/sign_in")) }
+    if (checkin.enabled !== true) {
+      return { result: { outcome: "failed", message: "Any Router 当前未启用签到" } }
+    }
+    if (checkin.stats?.checked_in_today === true) {
+      return { result: { outcome: "done", message: "今日已签到" } }
+    }
+    if (!checkin.stats || typeof checkin.stats !== "object" || Array.isArray(checkin.stats)
+        || typeof checkin.stats.checked_in_today !== "boolean") {
+      throw new AnyRouterError("upstream", "签到状态未明确说明今日是否已签到；未发送签到请求")
+    }
+    return { result: checkinResult(await request("POST", "/api/user/checkin")) }
   })
 }
 

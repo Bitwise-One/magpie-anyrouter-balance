@@ -1,5 +1,5 @@
 import { AnyRouterError, DEFAULT_BASE_URL, DEFAULT_USER_AGENT,
-  checkIn, formatUSD, importCookie, normalizeBaseURL, queryBalance, queryUsage } from "./session.mjs"
+  checkIn, formatUSD, importAccessToken, normalizeBaseURL, queryBalance, queryUsage } from "./session.mjs"
 
 const PROVIDER = "anyrouter-balance"
 
@@ -10,7 +10,7 @@ async function AnyRouterBalancePlugin({ client }, options = {}) {
   function requestOptions(auth, signal) {
     const baseURL = configuredBase()
     if (auth.metadata?.origin !== baseURL) {
-      throw new AnyRouterError("config", "服务地址与登录时不同；为防止凭据外发，请在新地址重新导入 Cookie")
+      throw new AnyRouterError("config", "服务地址与登录时不同；为防止凭据外发，请在新地址重新导入安全访问令牌")
     }
     return { credential: auth.key, userId: auth.metadata?.userId, baseURL,
       userAgent: auth.metadata?.userAgent ?? DEFAULT_USER_AGENT, signal }
@@ -70,7 +70,7 @@ async function AnyRouterBalancePlugin({ client }, options = {}) {
       const result = await checkIn(requestOptions(auth, signal))
       completed = result.result
       if (!await persist(auth, result.credential, getAuth)) {
-        return { ...completed, message: `${completed.message ?? ""}；登录信息已更新，旧 Cookie 未保存` }
+        return { ...completed, message: `${completed.message ?? ""}；登录信息已更新，旧安全访问令牌未保存` }
       }
       return completed
     } catch (error) {
@@ -80,7 +80,7 @@ async function AnyRouterBalancePlugin({ client }, options = {}) {
         if (error.credential) {
           try {
             if (!await persist(auth, error.credential, getAuth)) {
-              return { outcome: "failed", message: "登录信息已更新，未覆盖新凭据；请重新检查签到状态" }
+              return { outcome: "failed", message: "登录信息已更新，未覆盖新安全访问令牌；请重新检查签到状态" }
             }
           } catch {
             return { outcome: error.kind === "waf" ? "captcha" : "failed",
@@ -101,7 +101,7 @@ async function AnyRouterBalancePlugin({ client }, options = {}) {
   async function accountOperation(action, getAuth, signal) {
     const initial = await getAuth()
     if (initial?.type !== "api" || typeof initial.key !== "string") {
-      return failure(action, "请先导入 AnyRouter 登录 Cookie")
+      return failure(action, "请先导入 Any Router 安全访问令牌")
     }
     const account = `${initial.metadata?.origin}\n${initial.metadata?.userId}`
     let state = inflight.get(account)
@@ -138,40 +138,36 @@ async function AnyRouterBalancePlugin({ client }, options = {}) {
     auth: {
       provider: PROVIDER,
       methods: [{
-        // The interactive callback can return a key; magpie saves it as an API credential.
-        // This imports a browser session, not OAuth and not a fictional refresh token.
-        type: "oauth", label: "导入登录 Cookie（只读验证）",
+        type: "oauth", label: "导入安全访问令牌（只读验证）",
         prompts: [
-          { type: "password", key: "cookie", message: "完整登录 Cookie（包含 session，不会回显）",
-            validate: value => typeof value === "string" && value.trim() && !/[\r\n]/.test(value) ? undefined : "请填写单个账号的完整 Cookie" },
-          { type: "text", key: "userId", message: "AnyRouter 用户 ID（浏览器 New-Api-User 请求头）",
-            validate: value => /^[1-9]\d*$/.test(value ?? "") ? undefined : "用户 ID 必须是正整数" },
-          { type: "text", key: "userAgent", message: "浏览器 User-Agent（可留空使用默认值）" },
+          { type: "password", key: "accessToken", message: "安全访问令牌（nap_ 开头，不会回显）",
+            validate: value => typeof value === "string" && /^nap_[A-Za-z0-9]{43}$/.test(value.trim())
+              ? undefined : "请输入完整的安全访问令牌（nap_ 开头）" },
         ],
         async authorize(inputs, { signal } = {}) {
-          let baseURL, credential, userAgent
+          let baseURL, credential
           try {
             baseURL = configuredBase()
-            credential = importCookie(inputs?.cookie, baseURL)
-            userAgent = inputs?.userAgent?.trim() || options.userAgent || DEFAULT_USER_AGENT
+            credential = importAccessToken(inputs?.accessToken)
           } catch (error) {
             return { type: "failed", error: error instanceof AnyRouterError ? error.message : "登录配置无效" }
           }
           return {
-            url: "", method: "auto", instructions: "正在验证 Cookie 并只读查询余额；不会签到。",
+            url: "", method: "auto", instructions: "正在验证安全访问令牌并只读查询余额；不会签到。",
             async callback(_code, callbackOptions = {}) {
               try {
-                const result = await queryBalance({ credential, userId: inputs?.userId,
-                  baseURL, userAgent, signal: callbackOptions.signal ?? signal })
+                const result = await queryBalance({ credential, baseURL,
+                  userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
+                  signal: callbackOptions.signal ?? signal })
                 const user = result.user
                 return {
                   type: "success", key: result.credential,
-                  metadata: { origin: baseURL, userId: String(user.id), userAgent,
-                    email: typeof user.email === "string" && user.email ? user.email : `AnyRouter #${user.id}`,
+                  metadata: { origin: baseURL, userId: String(user.id),
+                    email: typeof user.email === "string" && user.email ? user.email : `Any Router #${user.id}`,
                     username: typeof user.username === "string" ? user.username : "" },
                 }
               } catch (error) {
-                return { type: "failed", error: error instanceof AnyRouterError ? error.message : "验证登录失败，未保存凭据" }
+                return { type: "failed", error: error instanceof AnyRouterError ? error.message : "验证安全访问令牌失败，未保存凭据" }
               }
             },
           }

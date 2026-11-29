@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test"
 import { CookieJar } from "tough-cookie"
 import plugin from "./index.mjs"
-import { AnyRouterError, beijingDayRange, checkIn, formatUSD, importCookie, queryBalance, queryUsage } from "./session.mjs"
+import { AnyRouterError, beijingDayRange, checkIn, formatUSD, importAccessToken, queryBalance, queryUsage } from "./session.mjs"
 
 const ARG = "0123456789abcdef0123456789abcdef01234567"
 const SOLUTION = "d2c7186598ab1a508a4f6064e4fa746323ab17c6"
@@ -23,10 +23,10 @@ async function withServer(handler, run) {
   finally { await server.stop(true) }
 }
 
-function credential(base) { return importCookie("session=synthetic", base) }
+function credential(fill = "a") { return importAccessToken(`nap_${fill.repeat(43)}`) }
 
 function stored(base) {
-  return { type: "api", key: credential(base),
+  return { type: "api", key: credential(),
     metadata: { origin: base, userId: "42", email: "fixture", userAgent: "fixture-browser" },
     extra: { keep: "consumer-owned" } }
 }
@@ -38,7 +38,7 @@ async function hooks(base, store) {
 
 test("known challenge merges rotating cookies without losing the login session", async () => {
   const seen = []
-  const result = await queryBalance({ credential: importCookie("session=synthetic; acw_tc=stale"),
+  const result = await queryBalance({ credential: credential(),
     userId: "42", fetcher: async (url, init) => {
       seen.push({ method: init.method, url, cookie: cookieValues(init.headers.get("Cookie")) })
       if (seen.length === 1) {
@@ -51,23 +51,23 @@ test("known challenge merges rotating cookies without losing the login session",
     } })
   expect(seen.map(e => e.method)).toEqual(["GET", "GET"])
   expect(seen.map(e => new URL(e.url).pathname)).toEqual(["/api/user/self", "/api/user/self"])
-  expect(seen[1].cookie).toEqual({ session: "synthetic", acw_tc: "fresh", cdn_sec_tc: "fresh-cdn", [WAF_COOKIE]: SOLUTION })
-  const jar = CookieJar.deserializeSync(JSON.parse(result.credential))
+  expect(seen[1].cookie).toEqual({ acw_tc: "fresh", cdn_sec_tc: "fresh-cdn", [WAF_COOKIE]: SOLUTION })
+  const jar = CookieJar.deserializeSync(JSON.parse(result.credential).wafCookies)
   expect(cookieValues(jar.getCookieStringSync("https://anyrouter.top/api/user/self"))).toEqual(seen[1].cookie)
 })
 
 test("cookie expiry, deletion and domain/path scope survive persisted state", async () => {
-  const result = await queryBalance({ credential: importCookie("session=synthetic; obsolete=old"), userId: "42",
+  const result = await queryBalance({ credential: credential(), userId: "42",
     fetcher: async () => {
       const headers = new Headers()
       headers.append("Set-Cookie", "obsolete=; Max-Age=0; Path=/")
       headers.append("Set-Cookie", "foreign=wrong; Domain=elsewhere.test; Path=/")
       headers.append("Set-Cookie", "private=value; Path=/elsewhere")
-      headers.append("Set-Cookie", "session=rotated; Path=/; Secure")
+      headers.append("Set-Cookie", "acw_tc=rotated; Path=/; Secure")
       return new Response(JSON.stringify({ success: true, data: user }), { headers })
     } })
-  const jar = CookieJar.deserializeSync(JSON.parse(result.credential))
-  expect(cookieValues(jar.getCookieStringSync("https://anyrouter.top/api/user/self"))).toEqual({ session: "rotated" })
+  const jar = CookieJar.deserializeSync(JSON.parse(result.credential).wafCookies)
+  expect(cookieValues(jar.getCookieStringSync("https://anyrouter.top/api/user/self"))).toEqual({ acw_tc: "rotated" })
   expect(jar.getCookieStringSync("https://elsewhere.test/api/user/self")).toBe("")
 })
 
@@ -75,7 +75,7 @@ test("repeated known challenges are bounded and unknown challenges are not retri
   for (const [body, attempts] of [[challenge, 3], ["<html>interactive verification</html>", 1]]) {
     let count = 0
     try {
-      await queryBalance({ credential: importCookie("session=synthetic"), userId: "42", fetcher: async () => {
+      await queryBalance({ credential: credential(), userId: "42", fetcher: async () => {
         count++
         return new Response(body, { headers: { "X-Tengine-Error": "denied by http_custom" } })
       } })
@@ -91,7 +91,7 @@ test("repeated known challenges are bounded and unknown challenges are not retri
 
 test("unknown HTML 401 is not misclassified as an expired account", async () => {
   try {
-    await queryBalance({ credential: importCookie("session=synthetic"), userId: "42",
+    await queryBalance({ credential: credential(), userId: "42",
       fetcher: async () => new Response("<html>gateway login</html>", { status: 401 }) })
     throw new Error("expected rejection")
   } catch (error) {
@@ -103,10 +103,10 @@ test("invalid or unconfirmed balances cannot become a successful zero balance", 
   for (const payload of [{ success: false, data: user }, { success: true, data: { ...user, quota: undefined } },
     { success: true, data: { ...user, quota: true } }, { success: true, data: { ...user, id: 43 } },
     { success: true, data: { ...user, quota: Number.MAX_SAFE_INTEGER + 1 } }]) {
-    await expect(queryBalance({ credential: importCookie("session=synthetic"), userId: "42",
+    await expect(queryBalance({ credential: credential(), userId: "42",
       fetcher: async () => json(payload) })).rejects.toBeInstanceOf(AnyRouterError)
   }
-  const result = await queryBalance({ credential: importCookie("session=synthetic"), userId: "42",
+  const result = await queryBalance({ credential: credential(), userId: "42",
     fetcher: async () => json({ success: true, data: { ...user, quota: 0, used_quota: 0 } }) })
   expect(formatUSD(result.user.quota)).toBe("$0.00")
 })
@@ -117,11 +117,11 @@ test("currency preserves single-quota precision and negative credit", () => {
   expect(formatUSD(12500000)).toBe("$25.00")
 })
 
-test("usage persists rotated credentials and preserves unknown account fields", async () => {
+test("usage keeps the Bearer token stable while saving unrelated WAF cookies", async () => {
   const events = []
   await withServer(request => {
     if (new URL(request.url).pathname === "/api/log/self/stat") return json({ success: true, data: { quota: 300000 } })
-    events.push(cookieValues(request.headers.get("Cookie")))
+    events.push(request.headers.get("Authorization"))
     return new Response(JSON.stringify({ success: true, data: user }), {
       headers: { "Set-Cookie": "session=rotated; Path=/" },
     })
@@ -132,7 +132,8 @@ test("usage persists rotated credentials and preserves unknown account fields", 
     expect((await extension.auth.usage(getAuth)).balance).toContain("$25.00")
     expect(store.auth.extra).toEqual({ keep: "consumer-owned" })
     await extension.auth.usage(getAuth)
-    expect(events).toEqual([{ session: "synthetic" }, { session: "rotated" }])
+    const authorization = `Bearer ${JSON.parse(store.auth.key).accessToken}`
+    expect(events).toEqual([authorization, authorization])
   })
 })
 
@@ -169,7 +170,7 @@ test("an old in-flight query cannot replace a newly imported login", async () =>
     const extension = await hooks(base, store)
     const pending = extension.auth.usage(async () => structuredClone(store.auth))
     await ready
-    const newer = { ...stored(base), key: importCookie("session=new-login", base) }
+    const newer = { ...stored(base), key: credential("b") }
     store.auth = newer
     release(new Response(JSON.stringify({ success: true, data: user }), {
       headers: { "Set-Cookie": "session=old-rotated; Path=/" },
@@ -181,45 +182,44 @@ test("an old in-flight query cannot replace a newly imported login", async () =>
   })
 })
 
-test("check-in warms up the same CookieJar then submits exactly one POST", async () => {
+test("check-in checks status, then submits once and reads the structured reward", async () => {
   const seen = []
-  const result = await checkIn({ credential: importCookie("session=synthetic"), userId: "42",
+  const result = await checkIn({ credential: credential(), userId: "42",
     fetcher: async (url, init) => {
       seen.push({ method: init.method, path: new URL(url).pathname,
-        cookie: cookieValues(init.headers.get("Cookie")) })
-      if (seen.length === 1) return new Response(challenge, {
-        headers: { "Set-Cookie": "acw_tc=preflight; Path=/; Secure" } })
-      if (init.method === "GET") return json({ success: true, data: user })
-      return new Response(JSON.stringify({ success: true, message: "签到成功，获得 $25 额度" }), {
-        headers: { "Set-Cookie": "session=after-checkin; Path=/; Secure" } })
+        authorization: init.headers.get("Authorization") })
+      if (new URL(url).pathname === "/api/user/checkin" && init.method === "GET") {
+        return json({ success: true, data: { enabled: true, stats: { checked_in_today: false } } })
+      }
+      return json({ success: true, message: "Check-in successful", data: { quota_awarded: 12500000 } })
     } })
   expect(seen.map(e => [e.method, e.path])).toEqual([
-    ["GET", "/api/user/self"], ["GET", "/api/user/self"], ["POST", "/api/user/sign_in"],
+    ["GET", "/api/user/checkin"], ["POST", "/api/user/checkin"],
   ])
-  expect(seen[2].cookie.session).toBe("synthetic")
-  expect(seen[2].cookie.acw_tc).toBe("preflight")
-  expect(seen[2].cookie[WAF_COOKIE]).toBe(SOLUTION)
+  expect(seen[0].authorization).toBe(`Bearer ${JSON.parse(credential()).accessToken}`)
   expect(result.result.outcome).toBe("claimed")
   expect(result.result.credit).toBe(25)
-  expect(cookieValues(CookieJar.deserializeSync(JSON.parse(result.credential))
-    .getCookieStringSync("https://anyrouter.top/api/user/self")).session).toBe("after-checkin")
 })
 
-test("already signed-in responses do not claim another reward", async () => {
-  for (const payload of [{ success: true, message: "" },
-    { success: true, message: "今日已签到" }, { success: false, message: "今天已经签到" }]) {
-    const result = await checkIn({ credential: importCookie("session=synthetic"), userId: "42",
-      fetcher: async (_url, init) => json(init.method === "GET" ? { success: true, data: user } : payload) })
-    expect(result.result.outcome).toBe("done")
-    expect(result.result.credit).toBeUndefined()
+test("disabled or already completed check-in never sends a mutation", async () => {
+  for (const [status, outcome] of [
+    [{ success: true, data: { enabled: false, stats: { checked_in_today: false } } }, "failed"],
+    [{ success: true, data: { enabled: true, stats: { checked_in_today: true } } }, "done"],
+  ]) {
+    const methods = []
+    const result = await checkIn({ credential: credential(), userId: "42",
+      fetcher: async (_url, init) => { methods.push(init.method); return json(status) } })
+    expect(result.result.outcome).toBe(outcome)
+    expect(methods).toEqual(["GET"])
   }
 })
 
-test("denied or malformed POST responses are failures, never successful claims", async () => {
+test("denied or malformed check-in responses never claim a reward", async () => {
   for (const payload of [{ success: false, message: "签到失败" }, {}, [], { success: "true", message: "签到成功" }]) {
     let posts = 0
     await withServer(request => {
-      if (request.method === "GET") return json({ success: true, data: user })
+      if (request.method === "GET") return json({ success: true,
+        data: { enabled: true, stats: { checked_in_today: false } } })
       posts++
       return json(payload)
     }, async base => {
@@ -233,11 +233,12 @@ test("denied or malformed POST responses are failures, never successful claims",
   }
 })
 
-test("POST WAF challenge returns captcha, saves cookies and is never replayed", async () => {
+test("POST WAF challenge reports captcha and never replays the check-in", async () => {
   const events = []
   await withServer(request => {
     events.push(request.method)
-    if (request.method === "GET") return json({ success: true, data: user })
+    if (request.method === "GET") return json({ success: true,
+      data: { enabled: true, stats: { checked_in_today: false } } })
     return new Response(challenge + "TOKEN_DO_NOT_LOG", {
       headers: { "X-Tengine-Error": "denied by http_custom", "Set-Cookie": "acw_tc=post-token; Path=/" },
     })
@@ -250,16 +251,17 @@ test("POST WAF challenge returns captcha, saves cookies and is never replayed", 
     expect(result.message).not.toContain("<html>")
     expect(events).toEqual(["GET", "POST"])
     expect(store.auth.extra).toEqual({ keep: "consumer-owned" })
-    expect(cookieValues(CookieJar.deserializeSync(JSON.parse(store.auth.key))
-      .getCookieStringSync(`${base}/api/user/self`)).acw_tc).toBe("post-token")
+    const cookies = CookieJar.deserializeSync(JSON.parse(store.auth.key).wafCookies)
+    expect(cookies.getCookiesSync(`${base}/api/user/self`).find(cookie => cookie.key === "acw_tc")?.value)
+      .toBe("post-token")
   })
 })
 
-test("preflight rejects an expired or mismatched account without submitting POST", async () => {
+test("preflight rejects an expired or unknown check-in status without posting", async () => {
   for (const [response, outcome] of [
     [() => new Response(JSON.stringify({ success: false, message: "unauthorized" }), { status: 401 }), "failed"],
-    [() => json({ success: true, data: { ...user, id: 43 } }), "failed"],
-    [() => json({ success: false, message: "请完成验证码" }), "captcha"],
+    [() => json({ success: true, data: { enabled: true, stats: {} } }), "failed"],
+    [() => json({ success: false, message_key: "Turnstile verification failed" }), "captcha"],
   ]) {
     const events = []
     await withServer(request => { events.push(request.method); return response() }, async base => {
@@ -272,12 +274,13 @@ test("preflight rejects an expired or mismatched account without submitting POST
   }
 })
 
-test("explicit CAPTCHA on POST is reported rather than treated as a retryable failure", async () => {
+test("explicit CAPTCHA on POST is reported rather than treated as retryable", async () => {
   const events = []
   await withServer(request => {
     events.push(request.method)
-    return json(request.method === "GET" ? { success: true, data: user }
-      : { success: false, message: "请完成人机验证 captcha" })
+    return json(request.method === "GET"
+      ? { success: true, data: { enabled: true, stats: { checked_in_today: false } } }
+      : { success: false, message_key: "Turnstile verification failed" })
   }, async base => {
     const store = { auth: stored(base) }
     const extension = await hooks(base, store)
@@ -286,20 +289,20 @@ test("explicit CAPTCHA on POST is reported rather than treated as a retryable fa
   })
 })
 
-test("usage and concurrent check-in calls share fresh credentials and submit once", async () => {
+test("usage and concurrent check-in calls share the Bearer credential and submit once", async () => {
   let release, started
   const ready = new Promise(resolve => { started = resolve })
   const delayed = new Promise(resolve => { release = resolve })
   const events = []
   await withServer(request => {
     const pathname = new URL(request.url).pathname
-    events.push({ method: request.method, pathname, cookie: cookieValues(request.headers.get("Cookie")) })
+    events.push({ method: request.method, pathname, authorization: request.headers.get("Authorization") })
     if (events.length === 1) { started(); return delayed }
     if (pathname === "/api/log/self/stat") return json({ success: true, data: { quota: 300000 } })
-    if (request.method === "GET") return json({ success: true, data: user })
-    return new Response(JSON.stringify({ success: true, message: "签到成功，获得 $25 额度" }), {
-      headers: { "Set-Cookie": "session=from-checkin; Path=/" },
-    })
+    if (pathname === "/api/user/checkin" && request.method === "GET") {
+      return json({ success: true, data: { enabled: true, stats: { checked_in_today: false } } })
+    }
+    return json({ success: true, message: "Check-in successful", data: { quota_awarded: 12500000 } })
   }, async base => {
     const store = { auth: stored(base) }
     const extension = await hooks(base, store)
@@ -308,22 +311,16 @@ test("usage and concurrent check-in calls share fresh credentials and submit onc
     await ready
     const first = extension.auth.checkin(getAuth)
     const second = extension.auth.checkin(getAuth)
-    release(new Response(JSON.stringify({ success: true, data: user }), {
-      headers: { "Set-Cookie": "session=from-usage; Path=/" },
-    }))
+    release(json({ success: true, data: user }))
     const results = await Promise.all([usage, first, second])
     expect(results[0].balance).toContain("$25.00")
     expect(results[1].outcome).toBe("claimed")
     expect(results[2].credit).toBe(25)
     expect(events.map(e => [e.method, e.pathname])).toEqual([
       ["GET", "/api/user/self"], ["GET", "/api/log/self/stat"],
-      ["GET", "/api/user/self"], ["POST", "/api/user/sign_in"],
+      ["GET", "/api/user/checkin"], ["POST", "/api/user/checkin"],
     ])
-    expect(events[1].cookie.session).toBe("from-usage")
-    expect(events[2].cookie.session).toBe("from-usage")
-    expect(events[3].cookie.session).toBe("from-usage")
-    expect(cookieValues(CookieJar.deserializeSync(JSON.parse(store.auth.key))
-      .getCookieStringSync(`${base}/api/user/self`)).session).toBe("from-checkin")
+    expect(events.every(e => e.authorization === `Bearer ${JSON.parse(store.auth.key).accessToken}`)).toBe(true)
     expect(store.auth.extra).toEqual({ keep: "consumer-owned" })
   })
 })
@@ -331,9 +328,10 @@ test("usage and concurrent check-in calls share fresh credentials and submit onc
 test("confirmed check-in remains claimed when local credential persistence fails", async () => {
   let posts = 0
   await withServer(request => {
-    if (request.method === "GET") return json({ success: true, data: user })
+    if (request.method === "GET") return json({ success: true,
+      data: { enabled: true, stats: { checked_in_today: false } } })
     posts++
-    return json({ success: true, message: "签到成功，获得 $25 额度" })
+    return json({ success: true, message: "Check-in successful", data: { quota_awarded: 12500000 } })
   }, async base => {
     const auth = stored(base)
     const extension = await plugin.server({ client: { auth: {
@@ -382,7 +380,7 @@ test("first midday query includes all today's consumption but excludes gifts and
     { type: 1, created_at: midnight + 1, quota: 12500000 },
     { type: 1, created_at: midnight + 2, quota: 500000 },
   ]
-  const result = await queryUsage({ credential: importCookie("session=synthetic"), userId: "42",
+  const result = await queryUsage({ credential: credential(), userId: "42",
     fetcher: async (value, init) => {
       expect(init.method).toBe("GET")
       const url = new URL(value)
@@ -403,7 +401,7 @@ test("first midday query includes all today's consumption but excludes gifts and
 test("a midnight crossed during user-info warmup selects the new consumption day", async () => {
   let now = Date.parse("2026-11-08T15:59:59Z")
   const newDay = Date.parse("2026-11-08T16:00:00Z") / 1000
-  const result = await queryUsage({ credential: importCookie("session=synthetic"), userId: "42",
+  const result = await queryUsage({ credential: credential(), userId: "42",
     fetcher: async value => {
       const url = new URL(value)
       if (url.pathname === "/api/user/self") {
@@ -422,14 +420,14 @@ test("failed, missing or invalid daily statistics remain unknown, never fabricat
   for (const stats of [{ success: false, data: { quota: 0 } }, { success: true, data: {} },
     { success: true, data: { quota: true } }, { success: true, data: { quota: "0" } },
     { success: true, data: { quota: Number.MAX_SAFE_INTEGER + 1 } }]) {
-    const result = await queryUsage({ credential: importCookie("session=synthetic"), userId: "42",
+    const result = await queryUsage({ credential: credential(), userId: "42",
       fetcher: async value => json(new URL(value).pathname === "/api/user/self"
         ? { success: true, data: user } : stats) })
     expect(result.user.quota).toBe(12500000)
     expect(result.today.quota).toBeUndefined()
     expect(result.today.error).toBeDefined()
   }
-  const zero = await queryUsage({ credential: importCookie("session=synthetic"), userId: "42",
+  const zero = await queryUsage({ credential: credential(), userId: "42",
     fetcher: async value => json(new URL(value).pathname === "/api/user/self"
       ? { success: true, data: user } : { success: true, data: { quota: 0 } }) })
   expect(zero.today.quota).toBe(0)
@@ -483,7 +481,7 @@ test("path-specific WAF on stat auto-falls back to full consume-log pagination",
   }))
   rows.push({ type: 1, created_at: midnight + 5, quota: 12500000 }) // recharge, not consume
   const seen = []
-  const result = await queryUsage({ credential: importCookie("session=synthetic"), userId: "42",
+  const result = await queryUsage({ credential: credential(), userId: "42",
     fetcher: async value => {
       const url = new URL(value)
       seen.push(url.pathname + (url.searchParams.get("p") ? `?p=${url.searchParams.get("p")}` : ""))
@@ -604,5 +602,26 @@ test("daily fallback never issues a check-in POST", async () => {
     const extension = await hooks(base, store)
     await extension.auth.usage(async () => store.auth)
     expect(methods.every(method => method === "GET")).toBe(true)
+  })
+})
+test("expired legacy cookie credentials are rejected without contacting the server", async () => {
+  let reached = false
+  await expect(queryBalance({ credential: JSON.stringify({ cookies: [] }),
+    fetcher: async () => { reached = true; return json({ success: true, data: user }) } }))
+    .rejects.toMatchObject({ kind: "expired" })
+  expect(reached).toBe(false)
+})
+
+test("PAT scope denial is distinct from token expiration and preserves the balance", async () => {
+  await withServer(request => new URL(request.url).pathname === "/api/user/self"
+    ? json({ success: true, data: user })
+    : new Response(JSON.stringify({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", message: "scope denied" }), { status: 403 }),
+  async base => {
+    const store = { auth: stored(base) }
+    const extension = await hooks(base, store)
+    const result = await extension.auth.usage(async () => store.auth)
+    expect(result.balance).toBe("$25.00")
+    expect(result.signIn).toBe("kept")
+    expect(result.windows[2].display).toContain("权限")
   })
 })
