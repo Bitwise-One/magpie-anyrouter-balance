@@ -31,10 +31,10 @@ export function normalizeBaseURL(value = DEFAULT_BASE_URL) {
   return url.href.replace(/\/+$/, "")
 }
 
-function serializeCredential(accessToken, jar) {
+function serializeCredential(accessToken, jar, apiKey) {
   const wafCookies = jar.serializeSync()
   for (const cookie of wafCookies.cookies) delete cookie.lastAccessed
-  return JSON.stringify({ version: 2, accessToken, wafCookies })
+  return JSON.stringify({ version: 2, accessToken, ...(apiKey ? { apiKey } : {}), wafCookies })
 }
 
 export function importAccessToken(raw) {
@@ -42,6 +42,40 @@ export function importAccessToken(raw) {
     throw new AnyRouterError("config", "请输入完整的 New API 安全访问令牌（nap_ 开头）")
   }
   return serializeCredential(raw.trim(), new CookieJar())
+}
+
+function usableAPIKey(value) {
+  return typeof value === "string" && !value.startsWith("nap_") && /^[A-Za-z0-9_-]{20,512}$/.test(value)
+}
+
+/** @param {string} raw 模型 API Key；@param {string} accessToken 可选的账号监控 PAT。 */
+export function importAPIKey(raw, accessToken = "") {
+  const apiKey = typeof raw === "string" ? raw.trim().replace(/^Bearer +/i, "") : ""
+  if (!usableAPIKey(apiKey)) {
+    throw new AnyRouterError("config", "请输入完整的模型 API Key，不能使用 nap_ 安全访问令牌替代")
+  }
+  const pat = typeof accessToken === "string" ? accessToken.trim() : ""
+  if (pat && !/^nap_[A-Za-z0-9]{43}$/.test(pat)) {
+    throw new AnyRouterError("config", "可选监控令牌必须是完整的 nap_ 安全访问令牌")
+  }
+  return serializeCredential(pat || undefined, new CookieJar(), apiKey)
+}
+
+/** @param {string} credential 宿主保存的版本化凭据；不把两类密钥互相替代。 */
+export function readCredential(credential) {
+  let saved
+  try { saved = JSON.parse(credential) }
+  catch { throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入凭据") }
+  if (!saved || saved.version !== 2 || !saved.wafCookies || (!saved.accessToken && !saved.apiKey)) {
+    throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入凭据")
+  }
+  if (saved.accessToken !== undefined && !/^nap_[A-Za-z0-9]{43}$/.test(saved.accessToken)) {
+    throw new AnyRouterError("config", "保存的安全访问令牌格式无效，请重新导入")
+  }
+  if (saved.apiKey !== undefined && !usableAPIKey(saved.apiKey)) {
+    throw new AnyRouterError("config", "保存的模型 API Key 格式无效，请重新导入")
+  }
+  return saved
 }
 
 function challengeCookie(arg) {
@@ -68,15 +102,15 @@ function userData(data, userId) {
   return user
 }
 
-async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_URL,
-  userAgent = DEFAULT_USER_AGENT, signal, fetcher = globalThis.fetch }, operation) {
+/** @param {object} options 账号凭据、代理请求与认证类型；@param {Function} operation 有界接口操作。 */
+export async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_URL,
+  userAgent = DEFAULT_USER_AGENT, signal, fetcher = globalThis.fetch, authKind = "pat" }, operation) {
   const base = normalizeBaseURL(baseURL)
-  let saved
-  try { saved = JSON.parse(credential) }
-  catch { throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入安全访问令牌") }
-  if (!saved || saved.version !== 2 || typeof saved.accessToken !== "string"
-      || !/^nap_[A-Za-z0-9]{43}$/.test(saved.accessToken) || !saved.wafCookies) {
-    throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入安全访问令牌")
+  const saved = readCredential(credential)
+  const secret = authKind === "apiKey" ? saved.apiKey : saved.accessToken
+  if (!secret) {
+    throw new AnyRouterError("config", authKind === "apiKey"
+      ? "该账号尚未导入模型 API Key" : "账号监控和签到需要另行导入 nap_ 安全访问令牌（PAT）")
   }
   if (userId !== undefined && (typeof userId !== "string" || !/^[1-9]\d*$/.test(userId))) {
     throw new AnyRouterError("config", "保存的 Any Router 用户 ID 无效，请重新导入令牌")
@@ -91,7 +125,7 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
     const attempts = method === "GET" ? 3 : 1
     for (let attempt = 0; attempt < attempts; attempt++) {
       const headers = new Headers({ Accept: "application/json, text/plain, */*",
-        "User-Agent": userAgent, Referer: `${base}/`, Authorization: `Bearer ${saved.accessToken}`,
+        "User-Agent": userAgent, Referer: `${base}/`, Authorization: `Bearer ${secret}`,
         Cookie: jar.getCookieStringSync(url) })
       let response
       try {
@@ -119,9 +153,11 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
       try { data = JSON.parse(body) }
       catch { throw new AnyRouterError("waf", "接口返回非 JSON 页面，请检查浏览器验证状态；认证状态未被判定过期") }
       if (response.status === 401) {
-        throw new AnyRouterError("expired", "安全访问令牌已失效或被撤销，请重新创建并导入令牌")
+        throw new AnyRouterError("expired", authKind === "apiKey"
+          ? "模型 API Key 已失效或被撤销，请重新导入"
+          : "安全访问令牌已失效或被撤销，请重新创建并导入令牌")
       }
-      if (response.status === 403 && data.code === "ACCESS_TOKEN_SCOPE_DENIED") {
+      if (response.status === 403 && data?.code === "ACCESS_TOKEN_SCOPE_DENIED") {
         throw new AnyRouterError("scope", "安全访问令牌缺少此接口所需的权限，请重新签发包含对应权限的令牌")
       }
       if (response.status !== 200) {
@@ -132,13 +168,14 @@ async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_U
   }
 
   try {
-    return { ...await operation(request), credential: serializeCredential(saved.accessToken, jar) }
+    return { ...await operation(request), credential: serializeCredential(saved.accessToken, jar, saved.apiKey) }
   } catch (error) {
     if (error instanceof AnyRouterError) {
-      error.credential = serializeCredential(saved.accessToken, jar)
+      error.credential = serializeCredential(saved.accessToken, jar, saved.apiKey)
       throw error
     }
-    throw new AnyRouterError("upstream", "读取接口响应失败，认证状态保持不变", serializeCredential(saved.accessToken, jar))
+    throw new AnyRouterError("upstream", "读取接口响应失败，认证状态保持不变",
+      serializeCredential(saved.accessToken, jar, saved.apiKey))
   }
 }
 
