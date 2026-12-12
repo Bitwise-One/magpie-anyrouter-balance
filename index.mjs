@@ -1,5 +1,6 @@
 import { AnyRouterError, DEFAULT_BASE_URL, DEFAULT_USER_AGENT, checkIn, formatUSD,
-  importAPIKey, importAccessToken, normalizeBaseURL, queryBalance, queryUsage, readCredential } from "./session.mjs"
+  importAPIKey, importAccessToken, normalizeBaseURL, queryBalance, queryModelKeys, queryUsage,
+  readCredential, revealModelKey } from "./session.mjs"
 import { createModelFetch, modelCatalog, queryKeyUsage, queryModels } from "./relay.mjs"
 import { prepareResponsesBody } from "./responses-compat.mjs"
 
@@ -124,6 +125,13 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
     return error instanceof AnyRouterError ? error.message : fallback
   }
 
+  /** @param {string} apiKey 模型 Key；返回不可逆摘要，用作账号身份和显示标识。 */
+  function keyID(apiKey) {
+    const hasher = new Bun.CryptoHasher("sha256")
+    hasher.update(apiKey)
+    return Array.from(hasher.digest(), byte => byte.toString(16).padStart(2, "0")).join("")
+  }
+
   function cardActions(saved) {
     if (magpie?.cardActions !== true) return undefined
     return [{ id: "console", label: "官网控制台" },
@@ -234,9 +242,7 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
                 credential = discovered.credential
                 const catalog = modelCatalog(discovered.models, baseURL, options.models)
                 if (Object.keys(catalog).length === 0) throw new AnyRouterError("scope", "该模型 API Key 没有可调用的文本模型")
-                const hasher = new Bun.CryptoHasher("sha256")
-                hasher.update(readCredential(credential).apiKey)
-                apiKeyId = Array.from(hasher.digest(), byte => byte.toString(16).padStart(2, "0")).join("")
+                apiKeyId = keyID(readCredential(credential).apiKey)
                 modelHealth.set(`${baseURL}\n${apiKeyId}`, { count: Object.keys(catalog).length, at: new Date().toISOString() })
               }
               if (readCredential(credential).accessToken) {
@@ -256,6 +262,86 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
                 ...(monitoringWarning ? { monitoringWarning } : {}),
                 ...(apiKeyId ? { apiKeyId } : {}), ...(user ? { userId: String(user.id), username: user.username || "" } : {}) } }
             } catch (error) { return { type: "failed", error: safeMessage(error, "验证凭据失败，未保存") } }
+          },
+        }
+      },
+    }
+  }
+
+  /** 用 PAT 自动读取该账号自己的模型 Key；多个可用 Key 时必须指定名称或 ID，从不猜测。 */
+  function readKeyMethod() {
+    return {
+      type: "oauth", label: "从账号读取模型 Key（推荐）",
+      prompts: [
+        { type: "password", key: "accessToken", message: "安全访问令牌（nap_ 开头；需 api_key:read 与 api_key:reveal）",
+          validate: value => typeof value === "string" && /^nap_[A-Za-z0-9]{43}$/.test(value.trim())
+            ? undefined : "请输入完整的 nap_ 安全访问令牌" },
+        { type: "text", key: "keyName", message: "模型 Key 名称或 ID（留空自动选择唯一可用 Key）" },
+        { type: "text", key: "label", message: "账号名称（可留空，默认使用官网账号名）" },
+      ],
+      async authorize(inputs, { signal } = {}) {
+        let baseURL, credential
+        try {
+          baseURL = configuredBase()
+          credential = importAccessToken(inputs?.accessToken)
+        } catch (error) { return { type: "failed", error: safeMessage(error, "登录配置无效") } }
+        return {
+          url: "", method: "auto", instructions: "只读验证 PAT 并读取该账号已有的模型 Key；不会创建 Key、调用模型或签到。",
+          async callback(_code, callbackOptions = {}) {
+            const opts = { credential, baseURL, userAgent: options.userAgent ?? DEFAULT_USER_AGENT,
+              signal: callbackOptions.signal ?? signal }
+            try {
+              const balance = await queryBalance(opts)
+              credential = balance.credential
+              const user = balance.user
+              let listed
+              try {
+                listed = await queryModelKeys({ ...opts, credential })
+                credential = listed.credential
+              } catch (error) {
+                if (error instanceof AnyRouterError && error.kind === "scope") {
+                  throw new AnyRouterError("scope",
+                    "PAT 缺少读取模型 Key 的权限：需要 api_key:read（列出）与 api_key:reveal（读取）；也可改用手动导入模型 Key")
+                }
+                throw error
+              }
+              const usable = listed.keys.filter(entry => entry.usable)
+              if (usable.length === 0) {
+                throw new AnyRouterError("config", "该账号没有可用的模型 Key，请先在官网创建或启用一个")
+              }
+              const describe = key => `${key.name || "未命名"}#${key.id}`
+              const wanted = inputs?.keyName?.trim()
+              let chosen
+              if (wanted) {
+                chosen = usable.find(key => String(key.id) === wanted)
+                  || usable.find(key => key.name.toLowerCase() === wanted.toLowerCase())
+                if (!chosen) {
+                  throw new AnyRouterError("config",
+                    `没有找到可用的模型 Key「${wanted}」；可选：${usable.slice(0, 6).map(describe).join("、")}`)
+                }
+              } else if (usable.length === 1) {
+                chosen = usable[0]
+              } else {
+                throw new AnyRouterError("config",
+                  `账号有 ${usable.length} 个可用模型 Key，请输入名称或 ID：${usable.slice(0, 6).map(describe).join("、")}`)
+              }
+              const revealed = await revealModelKey({ ...opts, credential }, chosen.id)
+              credential = importAPIKey(revealed.apiKey, inputs?.accessToken)
+              const discovered = await queryModels({ ...opts, credential })
+              credential = discovered.credential
+              const catalog = modelCatalog(discovered.models, baseURL, options.models)
+              if (Object.keys(catalog).length === 0) {
+                throw new AnyRouterError("scope", `模型 Key「${describe(chosen)}」没有可调用的文本模型`)
+              }
+              const apiKeyId = keyID(readCredential(credential).apiKey)
+              modelHealth.set(`${baseURL}\n${apiKeyId}`,
+                { count: Object.keys(catalog).length, at: new Date().toISOString() })
+              return { type: "success", key: credential, metadata: { origin: baseURL,
+                email: inputs?.label?.trim() || user.email || `AnyRouter #${user.id}`,
+                apiKeyId, userId: String(user.id), username: user.username || "", keyName: chosen.name } }
+            } catch (error) {
+              return { type: "failed", error: safeMessage(error, "读取账号模型 Key 失败，未保存") }
+            }
           },
         }
       },
@@ -287,7 +373,7 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
     },
     auth: {
       provider: PROVIDER,
-      methods: [loginMethod(false), loginMethod(true)],
+      methods: [readKeyMethod(), loginMethod(false), loginMethod(true)],
       /** @param {object} a 新导入账号；@param {object} b 已保存账号，显示名称不参与身份比较。 */
       same(a, b) {
         if (a?.type !== "api" || b?.type !== "api" || !a.metadata?.origin || a.metadata.origin !== b.metadata?.origin) return false

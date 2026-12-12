@@ -35,19 +35,28 @@ magpie quota
 
 应用内修改插件源码后，关闭再开启该插件以重载。CLI 每次启动都会读取当前文件夹代码。
 
-## 导入模型 API Key
+## 导入模型 Key
 
-1. 在 magpie 的「AnyRouter 模型与用量」中选择「导入模型 API Key（可选 PAT 监控）」。CLI 可执行 `magpie plugin login anyrouter-balance` 后选择该方式。
-2. 粘贴 AnyRouter 已有的完整模型 API Key（通常 `sk-` 开头）。输入不回显；插件只读查询 `/v1/models` 验证，不发送付费模型请求。
-3. PAT 可留空。需要账号监控时填写 `nap_` PAT，插件另外查询 `/api/user/self` 验证；不能用 PAT 代替模型 API Key。
-4. 可填写账号名称。留空时使用密钥的 SHA-256 摘要标识，不在普通配置或元数据保存密钥明文。同一 Key 可重新导入，多个 Key 可分别登录。
+推荐按账号导入，不必手工复制 `sk-` Key：
+
+1. 在 magpie 的「AnyRouter 模型与用量」中选择「从账号读取模型 Key（推荐）」。CLI 可执行 `magpie plugin login anyrouter-balance` 后选择第一个方式。
+2. 粘贴 `nap_` 安全访问令牌（PAT）。插件只读验证 PAT，再列出该账号已有的模型 Key；不会创建、轮换或删除 Key，也不发送付费模型请求。
+3. 账号只有一个可用 Key 时自动选用；有多个时必须填写 Key 名称或 ID，插件从不猜测。名称留空时使用官网账号名。
+4. PAT 需要 `profile:read`（验证身份）、`api_key:read`（列出 Key）、`api_key:reveal`（读取 Key）。缺少时插件会列出缺少的权限。
 5. 更新文件夹插件后关闭再开启，刷新模型列表；在 magpie 模型选择器中选择 `anyrouter-balance/<实际模型 ID>`。账号和供应商代理继续由 magpie 管理。
+
+其他导入方式：
+
+- 「导入模型 API Key（可选 PAT 监控）」：手动粘贴已有的 `sk-` Key，适合由他人创建、或不愿授予 `api_key:reveal` 的 PAT。
+- 「导入安全访问令牌（仅监控与签到）」：只查余额、今日消耗和签到，不启用模型调用。
+
+已过期、额度耗尽或已禁用的 Key 不会被自动选择。
 
 ## PAT 监控账号
 
 仅需要余额与签到时，继续使用「导入安全访问令牌（仅监控与签到）」；现有 0.4.0 PAT 账号无需迁移，保持只监控用途，不会被当作可调用模型的账号。
 
-PAT 的最小权限：余额/累计消耗 `profile:read`；今日消耗 `usage:read`；签到状态 `wallet:read`，执行签到 `wallet:write`。无需 `api_key:reveal` 权限，因为插件只导入用户已有的 Key，不替用户创建或读取网站密钥。
+PAT 的最小权限：余额/累计消耗 `profile:read`；今日消耗 `usage:read`；签到状态 `wallet:read`，执行签到 `wallet:write`。按账号读取模型 Key 时另需 `api_key:read` 与 `api_key:reveal`；插件只读取账号已有的 Key，不创建、不轮换、不删除。
 
 同一条记录可保存模型 API Key 与 PAT，但它们可能对应不同账号。PAT 监控字段明确标为「PAT 账号」，不推断其余额就是模型 Key 所属账号余额。PAT 校验或监控失败会明确提示，但不阻止已验证模型 Key 的导入与调用。旧版浏览器 Cookie 登录仍需重新导入凭据。
 
@@ -140,4 +149,4 @@ bun test
 - [new-api 日志分页、统计类型与 SumUsedQuota 实现](https://github.com/QuantumNous/new-api/blob/main/model/log.go)
 - [公开的 AnyRouter JavaScript 挑战算法](https://github.com/paceaitian/anyrouter-balance/blob/master/app.py)
 
-0.5.0：新增模型 API Key 导入、真实模型发现、magpie 原生模型调用及流式转发；保留 PAT-only 监控账号。新增 Key 额度/到期、独立 PAT 监控、低余额提示、查询时间、卡片诊断和 Responses 工具兼容。0.4.0：迁移到 PAT 认证及新版签到接口。
+0.6.0：新增「从账号读取模型 Key（推荐）」：用 PAT 列出并读取该账号已有 Key，唯一可用时自动选用，多个时要求指定名称或 ID；过期、耗尽、禁用 Key 不自动选用。0.5.0：新增模型 API Key 导入、真实模型发现、magpie 原生模型调用及流式转发；保留 PAT-only 监控账号。新增 Key 额度/到期、独立 PAT 监控、低余额提示、查询时间、卡片诊断和 Responses 工具兼容。0.4.0：迁移到 PAT 认证及新版签到接口。

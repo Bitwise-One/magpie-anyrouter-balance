@@ -185,6 +185,46 @@ export async function queryBalance(options) {
   }))
 }
 
+/** @param {object} item 模型 Key 列表项；返回可安全展示的字段，缺失字段保持未知。 */
+function modelKeyItem(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)
+      || !Number.isSafeInteger(item.id) || item.id < 1) {
+    throw new AnyRouterError("upstream", "模型 Key 列表缺少有效 ID，不能自动选择")
+  }
+  const name = typeof item.name === "string" ? item.name.trim() : ""
+  const expired = Number.isSafeInteger(item.expired_time) ? item.expired_time : undefined
+  const remain = Number.isSafeInteger(item.remain_quota) ? item.remain_quota : undefined
+  const usable = item.status === 1
+    && (expired === -1 || (expired !== undefined && expired > Math.floor(Date.now() / 1000)))
+    && (item.unlimited_quota === true || (remain !== undefined && remain > 0))
+  return { id: item.id, name, usable }
+}
+
+/** @param {object} options 账号监控凭据参数，列出模型 Key 需要 api_key:read scope。 */
+export async function queryModelKeys(options) {
+  return withAccountSession(options, async request => {
+    const page = await request("GET", "/api/token/?p=1&page_size=100")
+    if (!page || typeof page !== "object" || Array.isArray(page) || page.success !== true
+        || !page.data || typeof page.data !== "object" || !Array.isArray(page.data.items)) {
+      throw new AnyRouterError("upstream", "模型 Key 列表格式无效，不能自动选择")
+    }
+    return { keys: page.data.items.map(modelKeyItem) }
+  })
+}
+
+/** @param {object} options 账号监控凭据参数；@param {number} id 要读取的模型 Key ID。 */
+export async function revealModelKey(options, id) {
+  if (!Number.isSafeInteger(id) || id < 1) throw new AnyRouterError("config", "模型 Key ID 无效")
+  return withAccountSession(options, async request => {
+    const data = await request("POST", `/api/token/${id}/key`)
+    const apiKey = data?.data?.key
+    if (data?.success !== true || typeof apiKey !== "string" || !apiKey.trim()) {
+      throw new AnyRouterError("upstream", "服务端没有返回可用的模型 Key；请在官网确认该 Key 状态")
+    }
+    return { apiKey: apiKey.trim() }
+  })
+}
+
 export function beijingDayRange(now = Date.now()) {
   const endTimestamp = Math.floor(now / 1000)
   const offset = 8 * 60 * 60

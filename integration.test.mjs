@@ -25,6 +25,13 @@ async function fixture(run, overrides = {}) {
     if (url.pathname === "/v1/models") return Response.json(models)
     if (url.pathname === "/api/usage/token/") return Response.json(tokenUsage)
     if (url.pathname === "/api/user/self") return Response.json({ success: true, data: user })
+    if (url.pathname === "/api/token/") return Response.json({ success: true, data: { items: [
+      { id: 7, name: "coding", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: true },
+    ] } })
+    const reveal = /^\/api\/token\/(\d+)\/key$/.exec(url.pathname)
+    if (reveal && request.method === "POST") {
+      return Response.json({ success: true, data: { key: reveal[1] === "8" ? otherKey : apiKey } })
+    }
     if (url.pathname === "/api/log/self/stat") return Response.json({ success: true, data: { quota: 300000 } })
     if (url.pathname === "/api/user/checkin") return Response.json({ success: true,
       data: { enabled: false, stats: { checked_in_today: false } } })
@@ -44,6 +51,18 @@ async function fixture(run, overrides = {}) {
 
 function keyMethod(hooks) {
   return hooks.auth.methods.find(method => method.prompts?.some(prompt => prompt.key === "apiKey"))
+}
+
+function patKeyMethod(hooks) {
+  return hooks.auth.methods.find(method => method.prompts?.some(prompt => prompt.key === "keyName"))
+}
+
+async function patLogin(hooks, store, inputs) {
+  const flow = await patKeyMethod(hooks).authorize(inputs)
+  if (flow.type === "failed") return flow
+  const result = await flow.callback()
+  if (result.type === "success") store.auth = { type: "api", key: result.key, metadata: result.metadata }
+  return result
 }
 
 async function login(hooks, store, inputs) {
@@ -215,4 +234,62 @@ test("account settlement compares keys and origins, not display names", async ()
     expect(hooks.auth.same(original, differentKeySameName)).toBe(false)
     expect(hooks.auth.same(original, { ...original, metadata: { origin: "https://elsewhere.invalid", email: "coding" } })).toBe(false)
   })
+})
+
+test("PAT reads the account's own model Key instead of asking for one", async () => {
+  await fixture(async ({ hooks, store, seen }) => {
+    const result = await patLogin(hooks, store, { accessToken: pat })
+    expect(result.type).toBe("success")
+    expect(JSON.parse(result.key).apiKey).toBe(apiKey)
+    expect(JSON.parse(result.key).accessToken).toBe(pat)
+    expect(result.metadata.userId).toBe("42")
+    expect(result.metadata.apiKeyId).toBeDefined()
+    expect(result.metadata.keyName).toBe("coding")
+    expect(seen.map(row => `${row.method} ${row.path}`)).toEqual([
+      "GET /api/user/self", "GET /api/token/", "POST /api/token/7/key", "GET /v1/models",
+    ])
+  })
+})
+
+test("multiple usable Keys require an explicit name and are never guessed", async () => {
+  const list = () => Response.json({ success: true, data: { items: [
+    { id: 7, name: "coding", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: true },
+    { id: 8, name: "Second", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: true },
+  ] } })
+  await fixture(async ({ hooks, store, seen }) => {
+    const failed = await patLogin(hooks, store, { accessToken: pat })
+    expect(failed.type).toBe("failed")
+    expect(failed.error).toContain("coding#7")
+    expect(failed.error).toContain("Second#8")
+    expect(store.auth).toBeUndefined()
+    expect(seen.some(row => row.path === "/api/token/7/key")).toBe(false)
+    const ok = await patLogin(hooks, store, { accessToken: pat, keyName: "second" })
+    expect(ok.type).toBe("success")
+    expect(JSON.parse(ok.key).apiKey).toBe(otherKey)
+    expect(seen.some(row => row.path === "/api/token/8/key")).toBe(true)
+  }, { "/api/token/": list })
+})
+
+test("expired, exhausted and disabled Keys are never auto-selected", async () => {
+  const list = () => Response.json({ success: true, data: { items: [
+    { id: 1, name: "expired", status: 1, expired_time: 1, remain_quota: 0, unlimited_quota: true },
+    { id: 2, name: "empty", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: false },
+    { id: 3, name: "disabled", status: 2, expired_time: -1, remain_quota: 0, unlimited_quota: true },
+    { id: 8, name: "live", status: 1, expired_time: -1, remain_quota: 500000, unlimited_quota: false },
+  ] } })
+  await fixture(async ({ hooks, store }) => {
+    const result = await patLogin(hooks, store, { accessToken: pat })
+    expect(result.type).toBe("success")
+    expect(JSON.parse(result.key).apiKey).toBe(otherKey)
+  }, { "/api/token/": list })
+})
+
+test("a PAT without key scopes names the permissions it needs", async () => {
+  await fixture(async ({ hooks, store }) => {
+    const result = await patLogin(hooks, store, { accessToken: pat })
+    expect(result.type).toBe("failed")
+    expect(result.error).toContain("api_key:read")
+    expect(result.error).toContain("api_key:reveal")
+    expect(store.auth).toBeUndefined()
+  }, { "/api/token/": () => Response.json({ success: false, code: "ACCESS_TOKEN_SCOPE_DENIED", message: "denied" }, { status: 403 }) })
 })
