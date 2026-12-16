@@ -52,7 +52,19 @@ magpie quota
 
 已过期、额度耗尽或已禁用的 Key 不会被 PAT 自动读取。导入后刷新模型列表时，插件会逐个读取每个 Key 的 `GET /v1/models`，合并模型清单，并保存每个模型对应的 Key。多个 Key 都提供同一模型时，由导入顺序靠前的 Key 处理该模型。
 
-已登录账号需要更新或追加 Key 时，在该账号行使用 magpie 的「重新登录」并再次选择「从账号读取模型 Key（推荐）」；留空 `keyName` 会按当前官网状态重新读取全部可用 Key。PAT 账号按用户 ID 识别为原账号，即使旧 Key 已被删除、替换或全部更换，也会原地更新凭据，不会新增重复账号。账号名称留空会使用官网账号名；如需保留现有显示名，请填写原名称。
+已登录账号需要更新或追加 Key 时，使用 CLI 的 `--account` 指定原账号并重新执行 PAT 读取。`--account` 可填写账号列表显示的名称或账号 key；留空 `keyName` 会按当前官网状态重新读取全部可用 Key。PAT 账号按用户 ID 识别为原账号，即使旧 Key 已被删除、替换或全部更换，也会原地更新凭据，不会新增重复账号。
+
+```powershell
+magpie plugin login anyrouter-balance "从账号读取模型 Key（推荐）" --account "账号列表中的名称"
+```
+
+如果不确定账号名称或 key，可先查看：
+
+```powershell
+magpie plugin list --json
+```
+
+在 `providers` 中查找 `"id": "anyrouter-balance"`，其 `accounts` 数组列出可传给 `--account` 的账号 `key` 和 `accountId`。界面没有「重新登录」按钮时也可使用上述命令，不需要先登出。
 
 ## PAT 监控账号
 
