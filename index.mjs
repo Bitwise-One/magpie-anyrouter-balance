@@ -474,6 +474,9 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
       same(a, b) {
         if (a?.type !== "api" || b?.type !== "api" || !a.metadata?.origin || a.metadata.origin !== b.metadata?.origin) return false
         try {
+          if (a.metadata.userId && b.metadata.userId) {
+            return a.metadata.userId === b.metadata.userId
+          }
           const left = credentialAPIKeys(a.key), right = credentialAPIKeys(b.key)
           if (left.length || right.length) {
             return left.length > 0 && right.length > 0

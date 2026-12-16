@@ -351,6 +351,16 @@ test("account settlement compares keys and origins, not display names", async ()
   })
 })
 
+test("re-signing in with replacement Keys keeps the same PAT account identity", async () => {
+  await fixture(async ({ hooks, baseURL }) => {
+    const original = { type: "api", key: importAPIKey(apiKey, pat),
+      metadata: { origin: baseURL, userId: "42", email: "coding" } }
+    const replacement = { type: "api", key: importAPIKey(otherKey, pat),
+      metadata: { origin: baseURL, userId: "42", email: "renamed" } }
+    expect(hooks.auth.same(original, replacement)).toBe(true)
+  })
+})
+
 test("PAT reads the account's own model Key instead of asking for one", async () => {
   await fixture(async ({ hooks, store, seen }) => {
     const result = await patLogin(hooks, store, { accessToken: pat })
