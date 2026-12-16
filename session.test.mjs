@@ -1,7 +1,8 @@
 import { test, expect } from "bun:test"
 import { CookieJar } from "tough-cookie"
 import plugin from "./index.mjs"
-import { AnyRouterError, beijingDayRange, checkIn, formatUSD, importAccessToken, queryBalance, queryUsage } from "./session.mjs"
+import { AnyRouterError, beijingDayRange, checkIn, formatUSD, importAPIKey, importAccessToken,
+  mergeCredential, queryBalance, queryUsage } from "./session.mjs"
 
 const ARG = "0123456789abcdef0123456789abcdef01234567"
 const SOLUTION = "d2c7186598ab1a508a4f6064e4fa746323ab17c6"
@@ -24,6 +25,8 @@ async function withServer(handler, run) {
 }
 
 function credential(fill = "a") { return importAccessToken(`nap_${fill.repeat(43)}`) }
+
+const API_KEY = `sk-${"k".repeat(48)}`
 
 function stored(base) {
   return { type: "api", key: credential(),
@@ -115,6 +118,27 @@ test("currency preserves single-quota precision and negative credit", () => {
   expect(formatUSD(1)).toBe("$0.000002")
   expect(formatUSD(-1)).toBe("-$0.000002")
   expect(formatUSD(12500000)).toBe("$25.00")
+})
+
+test("credential merge keeps model Key and PAT when an old snapshot only carries the PAT", () => {
+  const pat = `nap_${"p".repeat(43)}`
+  const current = importAPIKey(API_KEY, pat)
+  const oldSnapshot = importAccessToken(pat)
+  const merged = JSON.parse(mergeCredential(current, oldSnapshot))
+  expect(merged.apiKey).toBe(API_KEY)
+  expect(merged.accessToken).toBe(pat)
+})
+
+test("dashboard queries preserve the model Key while rotating WAF cookies", async () => {
+  const pat = `nap_${"p".repeat(43)}`
+  const result = await queryBalance({ credential: importAPIKey(API_KEY, pat), userId: "42",
+    fetcher: async () => new Response(JSON.stringify({ success: true, data: user }), {
+      headers: { "Set-Cookie": "acw_tc=rotated; Path=/; Secure" },
+    }) })
+  const saved = JSON.parse(result.credential)
+  expect(saved.apiKey).toBe(API_KEY)
+  expect(saved.accessToken).toBe(pat)
+  expect(saved.wafCookies.cookies.some(cookie => cookie.key === "acw_tc" && cookie.value === "rotated")).toBe(true)
 })
 
 test("usage keeps the Bearer token stable while saving unrelated WAF cookies", async () => {

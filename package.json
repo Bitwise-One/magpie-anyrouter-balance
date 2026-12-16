@@ -1,6 +1,6 @@
 {
   "name": "opencode-anyrouter-balance",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "AnyRouter model API Key authentication, native model calls, key quota, optional PAT balance monitoring and check-in for magpie.",
   "type": "module",
   "main": "./index.mjs",

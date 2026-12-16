@@ -78,6 +78,23 @@ export function readCredential(credential) {
   return saved
 }
 
+/**
+ * @param {string} current 当前已保存的版本化凭据。
+ * @param {string} incoming 即将写回的版本化凭据；风控 Cookie 以它为准。
+ * 合并两类密钥，避免旧调用返回的仅 PAT 快照删除当前账号已有的模型 Key。
+ */
+export function mergeCredential(current, incoming) {
+  const saved = readCredential(current)
+  const next = readCredential(incoming)
+  return JSON.stringify({
+    ...saved,
+    ...next,
+    accessToken: next.accessToken ?? saved.accessToken,
+    apiKey: next.apiKey ?? saved.apiKey,
+    wafCookies: next.wafCookies,
+  })
+}
+
 function challengeCookie(arg) {
   const shuffled = Buffer.from(UNSBOX.map(index => arg[index - 1]).join(""), "hex")
   for (let index = 0; index < shuffled.length; index++) shuffled[index] ^= XOR_KEY[index]

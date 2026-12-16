@@ -1,6 +1,6 @@
 import { AnyRouterError, DEFAULT_BASE_URL, DEFAULT_USER_AGENT, checkIn, formatUSD,
-  importAPIKey, importAccessToken, normalizeBaseURL, queryBalance, queryModelKeys, queryUsage,
-  readCredential, revealModelKey } from "./session.mjs"
+  importAPIKey, importAccessToken, mergeCredential, normalizeBaseURL, queryBalance, queryModelKeys,
+  queryUsage, readCredential, revealModelKey } from "./session.mjs"
 import { createModelFetch, modelCatalog, queryKeyUsage, queryModels } from "./relay.mjs"
 import { prepareResponsesBody } from "./responses-compat.mjs"
 
@@ -24,11 +24,12 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
     const current = await getAuth()
     // A finished old request must not replace a newly imported login or revive a logout.
     if (!current || current.key !== snapshot.key) return false
+    const merged = mergeCredential(current.key, credential)
     const accountId = current.metadata?.email ?? `AnyRouter #${current.metadata?.userId}`
     const uid = current.metadata?.apiKeyId ?? current.metadata?.userId
-    if (credential === current.key && current.accountId === accountId && current.uid === uid) return true
+    if (merged === current.key && current.accountId === accountId && current.uid === uid) return true
     await client.auth.set({ path: { id: PROVIDER }, body: {
-      ...current, key: credential, accountId, uid,
+      ...current, key: merged, accountId, uid,
     } })
     return true
   }
@@ -358,11 +359,18 @@ async function AnyRouterBalancePlugin({ client, magpie }, options = {}) {
       id: PROVIDER,
       async models(provider, { auth, signal } = {}) {
         if (!auth || auth.type !== "api") return {}
+        const saved = readCredential(auth.key)
+        if (!saved.apiKey) {
+          throw new AnyRouterError("config",
+            "该账号缺少模型 API Key；请从账号重新读取或手动导入模型 Key，然后刷新模型列表")
+        }
         const opts = requestOptions(auth, signal)
-        if (!readCredential(auth.key).apiKey) return {}
         try {
           const found = await queryModels(opts)
           const catalog = modelCatalog(found.models, opts.baseURL, { ...provider.models, ...options.models })
+          if (Object.keys(catalog).length === 0) {
+            throw new AnyRouterError("scope", "该模型 API Key 当前没有可调用的文本模型")
+          }
           modelHealth.set(accountKey(auth), { count: Object.keys(catalog).length, at: new Date().toISOString() })
           return catalog
         } catch (error) {

@@ -149,4 +149,4 @@ bun test
 - [new-api 日志分页、统计类型与 SumUsedQuota 实现](https://github.com/QuantumNous/new-api/blob/main/model/log.go)
 - [公开的 AnyRouter JavaScript 挑战算法](https://github.com/paceaitian/anyrouter-balance/blob/master/app.py)
 
-0.6.0：新增「从账号读取模型 Key（推荐）」：用 PAT 列出并读取该账号已有 Key，唯一可用时自动选用，多个时要求指定名称或 ID；过期、耗尽、禁用 Key 不自动选用。0.5.0：新增模型 API Key 导入、真实模型发现、magpie 原生模型调用及流式转发；保留 PAT-only 监控账号。新增 Key 额度/到期、独立 PAT 监控、低余额提示、查询时间、卡片诊断和 Responses 工具兼容。0.4.0：迁移到 PAT 认证及新版签到接口。
+0.6.1：保存 Cookie 轮换结果时合并模型 Key 与 PAT，阻止旧快照删除已有模型 Key；缺少 Key 或没有可调用文本模型时显示明确原因，不再静默返回空模型表。0.6.0：新增「从账号读取模型 Key（推荐）」：用 PAT 列出并读取该账号已有 Key，唯一可用时自动选用，多个时要求指定名称或 ID；过期、耗尽、禁用 Key 不自动选用。0.5.0：新增模型 API Key 导入、真实模型发现、magpie 原生模型调用及流式转发；保留 PAT-only 监控账号。新增 Key 额度/到期、独立 PAT 监控、低余额提示、查询时间、卡片诊断和 Responses 工具兼容。0.4.0：迁移到 PAT 认证及新版签到接口。

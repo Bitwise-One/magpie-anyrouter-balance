@@ -107,13 +107,24 @@ test("invalid model Key is not saved, even when the optional PAT is valid", asyn
   }, { "/v1/models": () => Response.json({ error: { message: "invalid key" } }, { status: 401 }) })
 })
 
-test("PAT-only accounts do not advertise callable models or act as model API keys", async () => {
+test("PAT-only accounts expose a diagnostic instead of a silent empty model list", async () => {
   await fixture(async ({ hooks, baseURL, store, seen }) => {
     store.auth = { type: "api", key: importAccessToken(pat), metadata: { origin: baseURL, userId: "42" } }
-    expect(await hooks.provider.models({ models: {} }, { auth: store.auth })).toEqual({})
+    await expect(hooks.provider.models({ models: {} }, { auth: store.auth }))
+      .rejects.toThrow("缺少模型 API Key")
     await expect(hooks.auth.loader(async () => store.auth)).rejects.toThrow("API Key")
     expect(seen).toEqual([])
   })
+})
+
+test("a Key with no supported text model reports why model discovery is empty", async () => {
+  await fixture(async ({ hooks, baseURL, store }) => {
+    store.auth = { type: "api", key: importAPIKey(apiKey), metadata: { origin: baseURL, apiKeyId: "fixture" } }
+    await expect(hooks.provider.models({ models: {} }, { auth: store.auth }))
+      .rejects.toThrow("没有可调用的文本模型")
+  }, { "/v1/models": () => Response.json({ data: [
+    { id: "image-only", supported_endpoint_types: ["image-generation"] },
+  ] }) })
 })
 
 test("magpie model discovery maps actual endpoint metadata to native protocol adapters", async () => {
@@ -154,6 +165,46 @@ test("API Key-only usage reports the key quota rather than inventing account bal
     expect(result.windows.find(window => window.name === "余额提醒").display).toContain("低")
     expect(seen.map(row => row.path)).toEqual(["/api/usage/token/"])
     expect(result.signIn).toBe("kept")
+  })
+})
+
+test("dashboard usage and check-in keep the model Key and PAT together", async () => {
+  await fixture(async ({ hooks, baseURL, store }) => {
+    store.auth = { type: "api", key: importAPIKey(apiKey, pat),
+      metadata: { origin: baseURL, apiKeyId: "fixture", userId: "42", email: "combined" } }
+    await hooks.auth.usage(async () => store.auth)
+    let saved = JSON.parse(store.auth.key)
+    expect(saved.apiKey).toBe(apiKey)
+    expect(saved.accessToken).toBe(pat)
+    const checked = await hooks.auth.checkin(async () => store.auth)
+    expect(checked.outcome).toBe("failed")
+    saved = JSON.parse(store.auth.key)
+    expect(saved.apiKey).toBe(apiKey)
+    expect(saved.accessToken).toBe(pat)
+  })
+})
+
+test("an old PAT-only in-flight request cannot remove a newly saved model Key", async () => {
+  let release, started
+  const ready = new Promise(resolve => { started = resolve })
+  const delayed = new Promise(resolve => { release = resolve })
+  await fixture(async ({ hooks, baseURL, store }) => {
+    store.auth = { type: "api", key: importAccessToken(pat),
+      metadata: { origin: baseURL, userId: "42", email: "fixture" } }
+    const pending = hooks.auth.usage(async () => structuredClone(store.auth))
+    await ready
+    const newer = { ...store.auth, key: importAPIKey(apiKey, pat) }
+    store.auth = newer
+    release(Response.json({ success: true, data: user }))
+    const result = await pending
+    expect(result.error).toContain("已更新")
+    expect(JSON.parse(store.auth.key).apiKey).toBe(apiKey)
+    expect(JSON.parse(store.auth.key).accessToken).toBe(pat)
+  }, {
+    "/api/user/self": async () => {
+      started()
+      return delayed
+    },
   })
 })
 
