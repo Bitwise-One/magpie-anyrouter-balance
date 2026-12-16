@@ -1,4 +1,5 @@
-import { AnyRouterError, normalizeBaseURL, readCredential, withAccountSession } from "./session.mjs"
+import { AnyRouterError, credentialAPIKeys, normalizeBaseURL, readCredential,
+  resolveCredentialAPIKey, withAccountSession } from "./session.mjs"
 
 const ENDPOINTS = [
   ["anthropic", "@ai-sdk/anthropic", "/v1"],
@@ -124,7 +125,10 @@ export function modelCatalog(rows, baseURL, overrides = {}) {
   return catalog
 }
 
-/** @param {object} options 会话参数，只查询当前模型 Key 的额度，不混用 PAT 账号余额。 */
+/**
+ * @param {object} options 会话参数，只查询当前模型 Key 的额度，不混用 PAT 账号余额。
+ * 多 Key 账号取第一项；完整集合查询由插件逐项完成。
+ */
 export async function queryKeyUsage(options) {
   return withAccountSession({ ...options, authKind: "apiKey" }, async request => {
     const payload = await request("GET", "/api/usage/token/")
@@ -177,7 +181,24 @@ function modelDestination(input, base) {
   for (const name of new Set(url.searchParams.keys())) {
     if (PRIVATE_QUERY.has(name.toLowerCase().replace(/[-_]/g, ""))) url.searchParams.delete(name)
   }
-  return { url: url.href, protocol }
+  let model
+  if (protocol === "gemini") {
+    const path = new URL(url.href).pathname.slice(new URL(base).pathname.replace(/\/+$/, "").length)
+    const match = /^\/v1beta\/models\/([^/]+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(path)
+    try { model = decodeURIComponent(match[1]) } catch {}
+  }
+  return { url: url.href, protocol, model }
+}
+
+/** @param {unknown} body 模型请求正文；只从字符串 JSON 读取明确模型 ID。 */
+function bodyModel(body) {
+  if (typeof body !== "string") return ""
+  try {
+    const value = JSON.parse(body)
+    return typeof value?.model === "string" ? value.model : ""
+  } catch {
+    return ""
+  }
 }
 
 /** @param {AbortSignal | undefined} signal 调用方取消信号，取消原因不进入错误消息。 */
@@ -205,17 +226,21 @@ export function createModelFetch(getAuth, baseURL, { fetcher = globalThis.fetch,
     checkCancelled(signal)
     if (auth?.type !== "api") throw new AnyRouterError("expired", "当前账号没有模型 API Key，请重新导入")
     if (auth.metadata?.origin !== base) throw new AnyRouterError("config", "当前账号绑定的服务地址与模型请求不一致，未发送凭据")
-    const saved = readCredential(auth.key)
-    if (!saved.apiKey) throw new AnyRouterError("expired", "PAT 不能调用模型，请导入模型 API Key")
+    const entries = credentialAPIKeys(auth.key)
+    if (entries.length === 0) throw new AnyRouterError("expired", "PAT 不能调用模型，请导入模型 API Key")
+    const model = destination.model || bodyModel(init.body)
+    const selected = model ? resolveCredentialAPIKey(auth.key, model) : entries.length === 1 ? entries[0] : undefined
+    if (!selected) throw new AnyRouterError("config", "多 Key 账号的模型请求缺少有效的 model，未发送凭据")
+    const apiKey = selected.apiKey
     const headers = new Headers(input instanceof Request ? input.headers : undefined)
     new Headers(init.headers).forEach((value, key) => headers.set(key, value))
     for (const name of PRIVATE_HEADERS) headers.delete(name)
     for (const name of [...headers.keys()]) if (name.startsWith("x-forwarded-")) headers.delete(name)
-    headers.set("authorization", `Bearer ${saved.apiKey}`)
+    headers.set("authorization", `Bearer ${apiKey}`)
     if (destination.protocol === "anthropic") {
-      headers.set("x-api-key", saved.apiKey)
+      headers.set("x-api-key", apiKey)
       if (!headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01")
-    } else if (destination.protocol === "gemini") headers.set("x-goog-api-key", saved.apiKey)
+    } else if (destination.protocol === "gemini") headers.set("x-goog-api-key", apiKey)
     let body = init.body
     if (destination.protocol === "responses" && typeof body === "string" && responsesTransform) {
       try { body = responsesTransform(body) }

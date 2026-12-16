@@ -156,6 +156,44 @@ test("magpie loader forwards streamed model calls and uses the freshly saved Key
   })
 })
 
+test("multiple manually imported Keys are discovered together and each model uses its routed Key", async () => {
+  const firstModels = { data: [
+    { id: "fixture-chat", supported_endpoint_types: ["openai"] },
+    { id: "shared-model", supported_endpoint_types: ["openai"] },
+  ] }
+  const secondModels = { data: [
+    { id: "backup-chat", supported_endpoint_types: ["openai"] },
+    { id: "shared-model", supported_endpoint_types: ["openai"] },
+  ] }
+  const keyFrom = request => Response.json(
+    request.headers.get("Authorization") === `Bearer ${apiKey}` ? firstModels : secondModels)
+  await fixture(async ({ hooks, baseURL, store, seen }) => {
+    const result = await login(hooks, store, { apiKey: `${apiKey}\n${otherKey}`, label: "pool" })
+    expect(result.type).toBe("success")
+    expect(JSON.parse(result.key).apiKeys).toHaveLength(2)
+    expect(result.metadata.apiKeyId.split(",")).toHaveLength(2)
+    expect(Object.keys(JSON.parse(result.key).modelRoutes))
+      .toEqual(["fixture-chat", "shared-model", "backup-chat"])
+    expect(seen.filter(row => row.path === "/v1/models").map(row => row.authorization))
+      .toEqual([`Bearer ${apiKey}`, `Bearer ${otherKey}`])
+
+    const catalog = await hooks.provider.models({ models: {} }, { auth: store.auth })
+    expect(Object.keys(catalog)).toEqual(["fixture-chat", "shared-model", "backup-chat"])
+    const saved = JSON.parse(store.auth.key)
+    expect(saved.modelRoutes["fixture-chat"]).toBe("key:" + saved.modelRoutes["fixture-chat"].slice(4))
+    expect(saved.modelRoutes["fixture-chat"]).toBe(saved.modelRoutes["shared-model"])
+    expect(saved.modelRoutes["backup-chat"]).not.toBe(saved.modelRoutes["shared-model"])
+
+    const loader = await hooks.auth.loader(async () => store.auth)
+    seen.length = 0
+    await loader.fetch(`${baseURL}/v1/chat/completions`, { method: "POST",
+      body: JSON.stringify({ model: "fixture-chat", messages: [] }) })
+    await loader.fetch(`${baseURL}/v1/chat/completions`, { method: "POST",
+      body: JSON.stringify({ model: "backup-chat", messages: [] }) })
+    expect(seen.map(row => row.authorization)).toEqual([`Bearer ${apiKey}`, `Bearer ${otherKey}`])
+  }, { "/v1/models": keyFrom })
+})
+
 test("API Key-only usage reports the key quota rather than inventing account balance", async () => {
   await fixture(async ({ hooks, baseURL, store, seen }) => {
     store.auth = { type: "api", key: importAPIKey(apiKey), metadata: { origin: baseURL, apiKeyId: "fixture", email: "key" } }
@@ -166,6 +204,32 @@ test("API Key-only usage reports the key quota rather than inventing account bal
     expect(seen.map(row => row.path)).toEqual(["/api/usage/token/"])
     expect(result.signIn).toBe("kept")
   })
+})
+
+test("multi-Key usage keeps one failed wallet visible and sums the remaining finite balances", async () => {
+  let failSecond = true
+  await fixture(async ({ hooks, baseURL, store, seen }) => {
+    const result = await login(hooks, store, { apiKey: `${apiKey}\n${otherKey}`, label: "pool" })
+    expect(result.type).toBe("success")
+    const usage = await hooks.auth.usage(async () => store.auth)
+    expect(usage.balance).toBe("$2.00")
+    expect(usage.plan).toBe("2 个模型 API Key")
+    expect(usage.windows.find(window => window.name === "多 Key 用量").display).toContain("1/2")
+    expect(usage.windows.find(window => window.name === "Key #2 用量").display)
+      .toContain("不可用")
+    expect(seen.filter(row => row.path === "/api/usage/token/").map(row => row.authorization))
+      .toEqual([`Bearer ${apiKey}`, `Bearer ${otherKey}`])
+
+    failSecond = false
+    const complete = await hooks.auth.usage(async () => store.auth)
+    expect(complete.balance).toBe("$3.00")
+    expect(complete.windows.find(window => window.name === "模型 Key 合计余额"))
+      .toEqual({ name: "模型 Key 合计余额", balance: 3, unit: "USD", display: "$3.00" })
+    expect(complete.windows.find(window => window.name === "多 Key 用量").display).toContain("2/2")
+  }, { "/api/usage/token/": request => request.headers.get("Authorization") === `Bearer ${otherKey}`
+    ? failSecond ? new Response("failure", { status: 500 })
+      : Response.json({ ...tokenUsage, data: { ...tokenUsage.data, total_available: 500000 } })
+    : Response.json(tokenUsage) })
 })
 
 test("dashboard usage and check-in keep the model Key and PAT together", async () => {
@@ -302,22 +366,23 @@ test("PAT reads the account's own model Key instead of asking for one", async ()
   })
 })
 
-test("multiple usable Keys require an explicit name and are never guessed", async () => {
+test("multiple usable Keys are all imported and routed by model", async () => {
   const list = () => Response.json({ success: true, data: { items: [
     { id: 7, name: "coding", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: true },
     { id: 8, name: "Second", status: 1, expired_time: -1, remain_quota: 0, unlimited_quota: true },
   ] } })
   await fixture(async ({ hooks, store, seen }) => {
-    const failed = await patLogin(hooks, store, { accessToken: pat })
-    expect(failed.type).toBe("failed")
-    expect(failed.error).toContain("coding#7")
-    expect(failed.error).toContain("Second#8")
-    expect(store.auth).toBeUndefined()
-    expect(seen.some(row => row.path === "/api/token/7/key")).toBe(false)
-    const ok = await patLogin(hooks, store, { accessToken: pat, keyName: "second" })
-    expect(ok.type).toBe("success")
-    expect(JSON.parse(ok.key).apiKey).toBe(otherKey)
+    const result = await patLogin(hooks, store, { accessToken: pat })
+    expect(result.type).toBe("success")
+    const saved = JSON.parse(result.key)
+    expect(saved.apiKey).toBe(apiKey)
+    expect(saved.apiKeys.map(entry => entry.apiKey)).toEqual([apiKey, otherKey])
+    expect(result.metadata.keyCount).toBe(2)
+    expect(result.metadata.keyNames).toBe("coding,Second")
+    expect(seen.some(row => row.path === "/api/token/7/key")).toBe(true)
     expect(seen.some(row => row.path === "/api/token/8/key")).toBe(true)
+    expect(seen.filter(row => row.path === "/v1/models").map(row => row.authorization))
+      .toEqual([`Bearer ${apiKey}`, `Bearer ${otherKey}`])
   }, { "/api/token/": list })
 })
 

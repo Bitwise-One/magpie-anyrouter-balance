@@ -31,10 +31,83 @@ export function normalizeBaseURL(value = DEFAULT_BASE_URL) {
   return url.href.replace(/\/+$/, "")
 }
 
-function serializeCredential(accessToken, jar, apiKey) {
+function usableAPIKey(value) {
+  return typeof value === "string" && !value.startsWith("nap_") && /^[A-Za-z0-9_-]{20,512}$/.test(value)
+}
+
+/** @param {string} apiKey 模型 Key；返回不可逆摘要，用作账号身份和模型路由标识。 */
+export function apiKeyFingerprint(apiKey) {
+  const hasher = new Bun.CryptoHasher("sha256")
+  hasher.update(apiKey)
+  return Array.from(hasher.digest(), byte => byte.toString(16).padStart(2, "0")).join("")
+}
+
+/** @param {object} entry 模型 Key 条目；返回可写入版本化凭据的安全副本。 */
+function normalizeAPIKeyEntry(entry) {
+  const value = typeof entry === "string" ? { apiKey: entry } : entry
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new AnyRouterError("config", "模型 API Key 条目格式无效")
+  }
+  const apiKey = typeof value.apiKey === "string" ? value.apiKey.trim().replace(/^Bearer +/i, "") : ""
+  if (!usableAPIKey(apiKey)) {
+    throw new AnyRouterError("config", "请输入完整的模型 API Key，不能使用 nap_ 安全访问令牌替代")
+  }
+  if (value.id !== undefined && (!Number.isSafeInteger(value.id) || value.id < 1)) {
+    throw new AnyRouterError("config", "模型 API Key ID 无效")
+  }
+  const name = typeof value.name === "string" ? value.name.trim() : ""
+  return {
+    ...(value.id !== undefined ? { id: value.id } : {}),
+    ...(name ? { name } : {}),
+    apiKey,
+  }
+}
+
+/** @param {object[]} entries 模型 Key 条目；去重并保留第一项的名称与 ID。 */
+function normalizeAPIKeyEntries(entries = []) {
+  if (!Array.isArray(entries)) throw new AnyRouterError("config", "模型 API Key 列表格式无效")
+  const seen = new Set()
+  const out = []
+  for (const value of entries) {
+    const entry = normalizeAPIKeyEntry(value)
+    if (seen.has(entry.apiKey)) continue
+    seen.add(entry.apiKey)
+    out.push(entry)
+  }
+  return out
+}
+
+/** @param {unknown} routes 模型到 Key 的路由表；只接受字符串选择器。 */
+function normalizeModelRoutes(routes) {
+  if (routes === undefined) return undefined
+  if (!routes || typeof routes !== "object" || Array.isArray(routes)) {
+    throw new AnyRouterError("config", "模型 API Key 路由格式无效")
+  }
+  const out = {}
+  for (const [model, selector] of Object.entries(routes)) {
+    if (!model || typeof selector !== "string" || !/^(?:id:[1-9]\d*|key:[0-9a-f]{64})$/.test(selector)) {
+      throw new AnyRouterError("config", "模型 API Key 路由格式无效")
+    }
+    out[model] = selector
+  }
+  return out
+}
+
+function serializeCredential(accessToken, jar, apiKeys = [], modelRoutes) {
   const wafCookies = jar.serializeSync()
   for (const cookie of wafCookies.cookies) delete cookie.lastAccessed
-  return JSON.stringify({ version: 2, accessToken, ...(apiKey ? { apiKey } : {}), wafCookies })
+  const keys = normalizeAPIKeyEntries(apiKeys)
+  const routes = normalizeModelRoutes(modelRoutes)
+  return JSON.stringify({
+    version: 2,
+    accessToken,
+    ...(keys.length ? {
+      apiKey: keys[0].apiKey,
+      ...(keys.length > 1 ? { apiKeys: keys } : {}),
+    } : {}),
+    ...(routes && Object.keys(routes).length ? { modelRoutes: routes } : {}),
+    wafCookies,
+  })
 }
 
 export function importAccessToken(raw) {
@@ -44,21 +117,27 @@ export function importAccessToken(raw) {
   return serializeCredential(raw.trim(), new CookieJar())
 }
 
-function usableAPIKey(value) {
-  return typeof value === "string" && !value.startsWith("nap_") && /^[A-Za-z0-9_-]{20,512}$/.test(value)
-}
-
 /** @param {string} raw 模型 API Key；@param {string} accessToken 可选的账号监控 PAT。 */
 export function importAPIKey(raw, accessToken = "") {
-  const apiKey = typeof raw === "string" ? raw.trim().replace(/^Bearer +/i, "") : ""
-  if (!usableAPIKey(apiKey)) {
-    throw new AnyRouterError("config", "请输入完整的模型 API Key，不能使用 nap_ 安全访问令牌替代")
-  }
+  return importAPIKeys([{ apiKey: raw }], accessToken)
+}
+
+/** @param {object[]} entries 模型 Key 条目；@param {string} accessToken 可选账号监控 PAT。 */
+export function importAPIKeys(entries, accessToken = "") {
+  const keys = normalizeAPIKeyEntries(entries)
+  if (keys.length === 0) throw new AnyRouterError("config", "请至少输入一个模型 API Key")
   const pat = typeof accessToken === "string" ? accessToken.trim() : ""
   if (pat && !/^nap_[A-Za-z0-9]{43}$/.test(pat)) {
     throw new AnyRouterError("config", "可选监控令牌必须是完整的 nap_ 安全访问令牌")
   }
-  return serializeCredential(pat || undefined, new CookieJar(), apiKey)
+  return serializeCredential(pat || undefined, new CookieJar(), keys)
+}
+
+/** @param {string} raw 每行一个模型 API Key；@param {string} accessToken 可选账号监控 PAT。 */
+export function importAPIKeysFromText(raw, accessToken = "") {
+  if (typeof raw !== "string") throw new AnyRouterError("config", "请输入模型 API Key")
+  const keys = raw.split(/\r?\n/).map(value => value.trim()).filter(Boolean)
+  return importAPIKeys(keys.map(apiKey => ({ apiKey })), accessToken)
 }
 
 /** @param {string} credential 宿主保存的版本化凭据；不把两类密钥互相替代。 */
@@ -66,7 +145,8 @@ export function readCredential(credential) {
   let saved
   try { saved = JSON.parse(credential) }
   catch { throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入凭据") }
-  if (!saved || saved.version !== 2 || !saved.wafCookies || (!saved.accessToken && !saved.apiKey)) {
+  if (!saved || saved.version !== 2 || !saved.wafCookies
+      || (!saved.accessToken && !saved.apiKey && !saved.apiKeys)) {
     throw new AnyRouterError("expired", "旧版浏览器 Cookie 登录已不兼容，请重新导入凭据")
   }
   if (saved.accessToken !== undefined && !/^nap_[A-Za-z0-9]{43}$/.test(saved.accessToken)) {
@@ -75,7 +155,51 @@ export function readCredential(credential) {
   if (saved.apiKey !== undefined && !usableAPIKey(saved.apiKey)) {
     throw new AnyRouterError("config", "保存的模型 API Key 格式无效，请重新导入")
   }
+  if (saved.apiKeys !== undefined) normalizeAPIKeyEntries(saved.apiKeys)
+  if (saved.modelRoutes !== undefined) normalizeModelRoutes(saved.modelRoutes)
   return saved
+}
+
+/** @param {string} credential 宿主保存的版本化凭据；按保存顺序返回全部模型 Key。 */
+export function credentialAPIKeys(credential) {
+  const saved = readCredential(credential)
+  const entries = saved.apiKeys ? normalizeAPIKeyEntries(saved.apiKeys) : []
+  if (saved.apiKey && !entries.some(entry => entry.apiKey === saved.apiKey)) {
+    entries.push({ apiKey: saved.apiKey })
+  }
+  return entries
+}
+
+/** @param {object} entry 模型 Key 条目；返回写入模型路由的稳定选择器。 */
+export function apiKeyRef(entry) {
+  const key = normalizeAPIKeyEntry(entry)
+  return key.id !== undefined ? `id:${key.id}` : `key:${apiKeyFingerprint(key.apiKey)}`
+}
+
+/**
+ * @param {string} credential 当前版本化凭据。
+ * @param {object} changes 要替换的模型 Key 集合或模型路由；未提供项保持原值。
+ */
+export function updateCredential(credential, { apiKeys, modelRoutes } = {}) {
+  const saved = readCredential(credential)
+  let jar
+  try { jar = CookieJar.deserializeSync(saved.wafCookies) }
+  catch { throw new AnyRouterError("config", "保存的风控 Cookie 状态损坏，请重新导入安全访问令牌") }
+  return serializeCredential(saved.accessToken, jar,
+    apiKeys === undefined ? credentialAPIKeys(credential) : apiKeys,
+    modelRoutes === undefined ? saved.modelRoutes : modelRoutes)
+}
+
+/** @param {string} credential 当前凭据；@param {string} model 要调用的模型 ID。 */
+export function resolveCredentialAPIKey(credential, model) {
+  const saved = readCredential(credential)
+  const entries = credentialAPIKeys(credential)
+  const selector = saved.modelRoutes?.[model]
+  const selected = selector ? entries.find(entry => apiKeyRef(entry) === selector) : undefined
+  if (selected) return selected
+  if (entries.length === 1) return entries[0]
+  if (entries.length === 0) throw new AnyRouterError("config", "该账号尚未导入模型 API Key")
+  throw new AnyRouterError("config", `模型「${model}」尚未绑定模型 API Key，请刷新模型列表`)
 }
 
 /**
@@ -86,13 +210,12 @@ export function readCredential(credential) {
 export function mergeCredential(current, incoming) {
   const saved = readCredential(current)
   const next = readCredential(incoming)
-  return JSON.stringify({
-    ...saved,
-    ...next,
-    accessToken: next.accessToken ?? saved.accessToken,
-    apiKey: next.apiKey ?? saved.apiKey,
-    wafCookies: next.wafCookies,
-  })
+  const keys = normalizeAPIKeyEntries([...credentialAPIKeys(incoming), ...credentialAPIKeys(current)])
+  let jar
+  try { jar = CookieJar.deserializeSync(next.wafCookies) }
+  catch { throw new AnyRouterError("config", "保存的风控 Cookie 状态损坏，请重新导入安全访问令牌") }
+  return serializeCredential(next.accessToken ?? saved.accessToken, jar, keys,
+    { ...saved.modelRoutes, ...next.modelRoutes })
 }
 
 function challengeCookie(arg) {
@@ -121,10 +244,12 @@ function userData(data, userId) {
 
 /** @param {object} options 账号凭据、代理请求与认证类型；@param {Function} operation 有界接口操作。 */
 export async function withAccountSession({ credential, userId, baseURL = DEFAULT_BASE_URL,
-  userAgent = DEFAULT_USER_AGENT, signal, fetcher = globalThis.fetch, authKind = "pat" }, operation) {
+  userAgent = DEFAULT_USER_AGENT, signal, fetcher = globalThis.fetch, authKind = "pat",
+  apiKeyEntry }, operation) {
   const base = normalizeBaseURL(baseURL)
   const saved = readCredential(credential)
-  const secret = authKind === "apiKey" ? saved.apiKey : saved.accessToken
+  const selected = authKind === "apiKey" && apiKeyEntry ? normalizeAPIKeyEntry(apiKeyEntry) : undefined
+  const secret = authKind === "apiKey" ? selected?.apiKey ?? saved.apiKey : saved.accessToken
   if (!secret) {
     throw new AnyRouterError("config", authKind === "apiKey"
       ? "该账号尚未导入模型 API Key" : "账号监控和签到需要另行导入 nap_ 安全访问令牌（PAT）")
@@ -185,14 +310,15 @@ export async function withAccountSession({ credential, userId, baseURL = DEFAULT
   }
 
   try {
-    return { ...await operation(request), credential: serializeCredential(saved.accessToken, jar, saved.apiKey) }
+    return { ...await operation(request),
+      credential: serializeCredential(saved.accessToken, jar, credentialAPIKeys(credential), saved.modelRoutes) }
   } catch (error) {
     if (error instanceof AnyRouterError) {
-      error.credential = serializeCredential(saved.accessToken, jar, saved.apiKey)
+      error.credential = serializeCredential(saved.accessToken, jar, credentialAPIKeys(credential), saved.modelRoutes)
       throw error
     }
     throw new AnyRouterError("upstream", "读取接口响应失败，认证状态保持不变",
-      serializeCredential(saved.accessToken, jar, saved.apiKey))
+      serializeCredential(saved.accessToken, jar, credentialAPIKeys(credential), saved.modelRoutes))
   }
 }
 
@@ -220,12 +346,42 @@ function modelKeyItem(item) {
 /** @param {object} options 账号监控凭据参数，列出模型 Key 需要 api_key:read scope。 */
 export async function queryModelKeys(options) {
   return withAccountSession(options, async request => {
-    const page = await request("GET", "/api/token/?p=1&page_size=100")
-    if (!page || typeof page !== "object" || Array.isArray(page) || page.success !== true
-        || !page.data || typeof page.data !== "object" || !Array.isArray(page.data.items)) {
-      throw new AnyRouterError("upstream", "模型 Key 列表格式无效，不能自动选择")
+    const pageSize = 100
+    const keys = []
+    let expected
+    for (let pageNumber = 1; ; pageNumber++) {
+      const page = await request("GET", `/api/token/?p=${pageNumber}&page_size=${pageSize}`)
+      if (!page || typeof page !== "object" || Array.isArray(page) || page.success !== true
+          || !page.data || typeof page.data !== "object" || Array.isArray(page.data)
+          || !Array.isArray(page.data.items)) {
+        throw new AnyRouterError("upstream", "模型 Key 列表格式无效，不能自动选择")
+      }
+      if (page.data.total !== undefined) {
+        if (!Number.isSafeInteger(page.data.total) || page.data.total < 0
+            || (expected !== undefined && page.data.total !== expected)) {
+          throw new AnyRouterError("upstream", "模型 Key 列表总数无效或分页期间发生变化")
+        }
+        expected ??= page.data.total
+      }
+      keys.push(...page.data.items.map(modelKeyItem))
+      if (page.data.items.length === 0) {
+        if (expected !== undefined && keys.length < expected) {
+          throw new AnyRouterError("upstream", "模型 Key 列表分页提前结束")
+        }
+        break
+      }
+      if (expected !== undefined && keys.length >= expected) {
+        if (keys.length !== expected) {
+          throw new AnyRouterError("upstream", "模型 Key 列表分页数量不一致")
+        }
+        break
+      }
+      if (expected === undefined && page.data.items.length < pageSize) break
+      if (pageNumber >= 100) {
+        throw new AnyRouterError("upstream", "模型 Key 数量超过安全上限，不能自动全部导入")
+      }
     }
-    return { keys: page.data.items.map(modelKeyItem) }
+    return { keys }
   })
 }
 

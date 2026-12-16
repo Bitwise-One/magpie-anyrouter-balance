@@ -1,8 +1,9 @@
 import { test, expect } from "bun:test"
 import { CookieJar } from "tough-cookie"
 import plugin from "./index.mjs"
-import { AnyRouterError, beijingDayRange, checkIn, formatUSD, importAPIKey, importAccessToken,
-  mergeCredential, queryBalance, queryUsage } from "./session.mjs"
+import { AnyRouterError, beijingDayRange, checkIn, credentialAPIKeys, formatUSD, importAPIKey,
+  importAPIKeys, importAccessToken, mergeCredential, queryBalance, queryModelKeys, queryUsage,
+  resolveCredentialAPIKey, updateCredential } from "./session.mjs"
 
 const ARG = "0123456789abcdef0123456789abcdef01234567"
 const SOLUTION = "d2c7186598ab1a508a4f6064e4fa746323ab17c6"
@@ -127,6 +128,54 @@ test("credential merge keeps model Key and PAT when an old snapshot only carries
   const merged = JSON.parse(mergeCredential(current, oldSnapshot))
   expect(merged.apiKey).toBe(API_KEY)
   expect(merged.accessToken).toBe(pat)
+})
+
+test("one credential stores multiple model Keys and resolves each model route", () => {
+  const backup = `sk-${"b".repeat(48)}`
+  const credential = importAPIKeys([
+    { id: 7, name: "coding", apiKey: API_KEY },
+    { id: 8, name: "backup", apiKey: backup },
+  ])
+  const saved = JSON.parse(credential)
+  expect(saved.version).toBe(2)
+  expect(saved.apiKey).toBe(API_KEY)
+  expect(saved.apiKeys.map(entry => entry.name)).toEqual(["coding", "backup"])
+  const routed = updateCredential(credential, { modelRoutes: {
+    coding: "id:7",
+    backup: "id:8",
+  } })
+  expect(resolveCredentialAPIKey(routed, "coding").apiKey).toBe(API_KEY)
+  expect(resolveCredentialAPIKey(routed, "backup").apiKey).toBe(backup)
+  expect(credentialAPIKeys(routed)).toHaveLength(2)
+})
+
+test("model Key listing follows all pages and rejects incomplete totals", async () => {
+  const seen = []
+  const result = await queryModelKeys({ credential: credential(), userId: "42",
+    fetcher: async value => {
+      const url = new URL(value)
+      seen.push(Number(url.searchParams.get("p")))
+      const page = Number(url.searchParams.get("p"))
+      const rows = page === 1
+        ? Array.from({ length: 100 }, (_, index) => ({
+          id: index + 1, name: `key-${index + 1}`, status: 1, expired_time: -1,
+          remain_quota: 0, unlimited_quota: true,
+        }))
+        : [{ id: 101, name: "key-101", status: 1, expired_time: -1,
+          remain_quota: 0, unlimited_quota: true }]
+      return json({ success: true, data: { items: rows, total: 101, page, page_size: 100 } })
+    } })
+  expect(result.keys).toHaveLength(101)
+  expect(seen).toEqual([1, 2])
+
+  await expect(queryModelKeys({ credential: credential(), userId: "42",
+    fetcher: async value => {
+      const page = Number(new URL(value).searchParams.get("p"))
+      return json({ success: true, data: { items: page === 1 ? Array(100).fill({
+        id: page, name: "fixture", status: 1, expired_time: -1,
+        remain_quota: 0, unlimited_quota: true,
+      }) : [], total: 101, page, page_size: 100 } })
+    } })).rejects.toThrow("提前结束")
 })
 
 test("dashboard queries preserve the model Key while rotating WAF cookies", async () => {

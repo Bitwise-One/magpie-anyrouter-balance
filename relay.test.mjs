@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { CookieJar } from "tough-cookie"
-import { importAPIKey } from "./session.mjs"
+import { importAPIKey, importAPIKeys, updateCredential } from "./session.mjs"
 import { createModelFetch, modelCatalog, queryKeyUsage, queryModels } from "./relay.mjs"
 
 const API_KEY = "sk-relay-fixture-key"
@@ -190,6 +190,34 @@ test("each model call reads the currently saved key rather than a loader snapsho
     await (await relay(`${base}/v1/chat/completions`, { method: "POST", body: "{}" })).text()
   })
   expect(received).toEqual([`Bearer ${API_KEY}`, "Bearer sk-replaced-fixture-key"])
+})
+
+test("multi-Key relay chooses the model route and rejects ambiguous requests without model IDs", async () => {
+  const backup = `sk-${"b".repeat(48)}`
+  const credential = updateCredential(importAPIKeys([
+    { id: 7, name: "primary", apiKey: API_KEY },
+    { id: 8, name: "backup", apiKey: backup },
+  ]), { modelRoutes: { primary: "id:7", backup: "id:8", gemini: "id:8" } })
+  const received = []
+  await withServer(request => {
+    received.push({ path: new URL(request.url).pathname,
+      authorization: request.headers.get("authorization"),
+      gemini: request.headers.get("x-goog-api-key") })
+    return new Response("ok")
+  }, async base => {
+    const saved = { type: "api", key: credential, metadata: { origin: base } }
+    const relay = createModelFetch(async () => saved, base)
+    await relay(`${base}/v1/chat/completions`, { method: "POST", body: JSON.stringify({ model: "primary" }) })
+    await relay(`${base}/v1/chat/completions`, { method: "POST", body: JSON.stringify({ model: "backup" }) })
+    await relay(`${base}/v1beta/models/gemini:generateContent`, { method: "POST", body: "{}" })
+    await expect(relay(`${base}/v1/chat/completions`, { method: "POST", body: "{}" }))
+      .rejects.toThrow("缺少有效的 model")
+  })
+  expect(received).toEqual([
+    { path: "/v1/chat/completions", authorization: `Bearer ${API_KEY}`, gemini: null },
+    { path: "/v1/chat/completions", authorization: `Bearer ${backup}`, gemini: null },
+    { path: "/v1beta/models/gemini:generateContent", authorization: `Bearer ${backup}`, gemini: backup },
+  ])
 })
 
 test("origin, base path, userinfo, fragment and non-model destinations are rejected before network", async () => {

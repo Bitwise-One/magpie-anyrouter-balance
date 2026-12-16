@@ -1,7 +1,7 @@
 {
   "name": "opencode-anyrouter-balance",
-  "version": "0.6.1",
-  "description": "AnyRouter model API Key authentication, native model calls, key quota, optional PAT balance monitoring and check-in for magpie.",
+  "version": "0.7.0",
+  "description": "Multiple AnyRouter model API Keys per account, model-aware routing, key quota, optional PAT balance monitoring and check-in for magpie.",
   "type": "module",
   "main": "./index.mjs",
   "files": ["index.mjs", "session.mjs", "relay.mjs", "responses-compat.mjs", "README.md"],
@@ -11,6 +11,6 @@
   "dependencies": { "tough-cookie": "^6.0.0" },
   "magpie": {
     "name": "AnyRouter 模型与用量",
-    "summary": { "zh": "用 PAT 直接读取账号已有模型 Key 并在 magpie 调用模型；也可手动导入 Key，另可监控余额、今日消耗与签到。", "en": "Read an account's existing AnyRouter model Key with a PAT and call models in magpie, with optional key import, balance monitoring and check-in." }
+    "summary": { "zh": "同一账号可导入多个 AnyRouter 模型 Key，按模型自动选择 Key；另可监控余额、今日消耗与签到。", "en": "Import multiple AnyRouter model Keys per account, route each model to its Key, and monitor balance, usage and check-in." }
   }
 }
